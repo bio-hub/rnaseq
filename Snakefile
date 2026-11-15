@@ -33,9 +33,15 @@ if not config["reference"].get("skip_check", False) and not os.path.exists(REFP[
         "Para planejar sem a referencia montada: --config reference='{skip_check: true}'"
     )
 
+# Diretorio dos FASTQ. `entrada` e o campo que o portal preenche (diretorio da
+# remessa verificada); sem ele, o comportamento de sempre: `samples/` no
+# diretorio de trabalho. O portal nao pode expor um campo que o workflow nao le
+# (portal_megazord, CLAUDE.md 1.12) -- antes desta linha, `entrada` era ignorado.
+SAMPLES_DIR = str(config.get("entrada") or "samples").rstrip("/")
+
 SAMPLES = sorted(
     os.path.basename(f).replace("_1.fastq.gz", "")
-    for f in glob.glob("samples/*_1.fastq.gz")
+    for f in glob.glob(f"{SAMPLES_DIR}/*_1.fastq.gz")
 )
 
 SHARED_GENOME = bool(config["star"].get("shared_genome", False))
@@ -52,8 +58,8 @@ rule all:
 # Trim adapters and low-quality reads
 rule trim_reads:
     input:
-        r1 = "samples/{sample}_1.fastq.gz",
-        r2 = "samples/{sample}_2.fastq.gz",
+        r1 = f"{SAMPLES_DIR}/{{sample}}_1.fastq.gz",
+        r2 = f"{SAMPLES_DIR}/{{sample}}_2.fastq.gz",
     output:
         r1 = f"{W['clean']}/{{sample}}_clean_1.fastq.gz",
         r2 = f"{W['clean']}/{{sample}}_clean_2.fastq.gz",
