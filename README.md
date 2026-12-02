@@ -328,18 +328,26 @@ unidade sequenciada** (um par `_1/_2.fastq.gz`):
 | `sample` | obrigatoria | prefixo do FASTQ (`SRR..._1.fastq.gz` -> `SRR...`) |
 | `condition` | obrigatoria | grupo. Comeca com letra; so letras, numeros e `_`; sem `_vs_`; ate 40 caracteres |
 | `individual` | opcional | doador/paciente/bloco. Presente => modelo pareado `~ individual + condition` |
+| `batch` | opcional | lote (diferenciacao, extracao, preparo de biblioteca). Covariavel aditiva: `~ batch [+ individual] + condition` |
 | `biosample` | opcional | amostra biologica. Linhas com o mesmo valor sao **replicas tecnicas** e tem as contagens **somadas** (`DESeq2::collapseReplicates`) antes do teste |
+
+`individual`, `batch` e `condition` sao atributos da amostra **biologica**: replicas tecnicas do mesmo
+`biosample` precisam concordar nas tres, ou a tabela e recusada (as contagens somadas nao carregam
+dois lotes). `batch` aqui e o lote que afeta a biologia ou o preparo; corrida de sequenciamento de
+uma mesma biblioteca e replica tecnica, nao lote. `batch` com um nivel so e ignorado com aviso.
+Lote confundido com a condicao (cada lote com um grupo so) ou aninhado no individuo e recusado: o
+modelo nao separa os dois efeitos.
 
 Coluna opcional, se existe, e preenchida em todas as linhas. Coluna com outro nome e **recusada**
 (um `paciente` no lugar de `individual` faria a analise sair nao-pareada sem aviso).
 
 ```csv
-sample,condition,individual,biosample
-I1_antes_L1,antes,1,I1_antes
-I1_antes_L2,antes,1,I1_antes
-I1_depois_L1,depois,1,I1_depois
-I2_antes_L1,antes,2,I2_antes
-I2_depois_L1,depois,2,I2_depois
+sample,condition,individual,batch,biosample
+I1_antes_L1,antes,1,lote1,I1_antes
+I1_antes_L2,antes,1,lote1,I1_antes
+I1_depois_L1,depois,1,lote2,I1_depois
+I2_antes_L1,antes,2,lote2,I2_antes
+I2_depois_L1,depois,2,lote1,I2_depois
 ```
 
 Exemplos: `metadata/exp_design.pareado.example.csv` (pareado + tecnico) e
@@ -353,8 +361,9 @@ aceita `vs_reference` (padrao), `all_pairs` ou lista `[[numerador, denominador],
 **O que e decidido no parse** (`common.smk`, `deg_plan`), antes de qualquer alinhamento:
 
 - desenho invalido (coluna desconhecida, condicao com nome invalido, amostra sem FASTQ ou FASTQ sem
-  linha, replica tecnica com condicao diferente da irma, individuo confundido com condicao,
-  contraste com condicao inexistente, sem graus de liberdade) -> **o workflow nao comeca**
+  linha, replica tecnica que discorda da irma em condicao/individuo/lote, matriz de desenho sem
+  posto completo -- com o par de fatores confundido nomeado na mensagem --, contraste com condicao
+  inexistente, sem graus de liberdade) -> **o workflow nao comeca**
   (`WorkflowError` com a mensagem);
 - condicao com menos de `deg_analysis.min_reps` (padrao 2) **replicas biologicas** -> a DEG e
   **desligada**, com aviso no log; quantificacao roda e e entregue, e

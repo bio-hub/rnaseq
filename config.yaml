@@ -153,7 +153,7 @@ strandedness: "unstranded"
 deg_analysis:
   enabled: true
   # Dado do PROJETO (nao e referencia compartilhada), relativo ao workdir.
-  # Colunas: sample, condition [, individual] [, biosample] -- ver README.
+  # Colunas: sample, condition [, individual] [, batch] [, biosample] -- ver README.
   experiment_design_path: "metadata/exp_design.csv"
 
   # Condicao de referencia (denominador do log2FoldChange). Obrigatoria, exceto
