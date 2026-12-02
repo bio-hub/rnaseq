@@ -1,0 +1,6 @@
+sample,condition,individual,biosample
+SRR00000001_L1,controle,P01,P01_controle
+SRR00000001_L2,controle,P01,P01_controle
+SRR00000002,tratado,P01,P01_tratado
+SRR00000003,controle,P02,P02_controle
+SRR00000004,tratado,P02,P02_tratado
