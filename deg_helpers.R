@@ -109,14 +109,14 @@ parse_args = function(args) {
 # ---------------------------------------------------------------------------
 
 DESIGN_COLS_OBRIGATORIAS = c("sample", "condition")
-DESIGN_COLS_OPCIONAIS    = c("individual", "biosample")
+DESIGN_COLS_OPCIONAIS    = c("individual", "batch", "biosample")
 
 # Nivel de condicao vira nome de coluna no R, parte do nome de ARQUIVO de saida e
 # termo do contraste. Por isso o conjunto e mais estreito que o do portal
 # (_RE_VALOR_TABELA aceita "1", "a-b", "a.b"): comeca com letra, so letras,
 # digitos e sublinhado, sem "_vs_" (que e o separador do id do contraste).
 RE_NIVEL = "^[A-Za-z][A-Za-z0-9_]{0,39}$"
-# sample/individual/biosample: o mesmo conjunto do portal.
+# sample/individual/batch/biosample: o mesmo conjunto do portal.
 RE_ID = "^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}$"
 
 read_design = function(path) {
@@ -152,7 +152,7 @@ read_design = function(path) {
   dup = unique(d$sample[duplicated(d$sample)])
   if (length(dup)) recusar("amostra repetida na tabela: ", paste(dup, collapse = ", "), ".")
 
-  for (col in intersect(c("sample", "individual", "biosample"), names(d))) {
+  for (col in intersect(c("sample", "individual", "batch", "biosample"), names(d))) {
     ruins = unique(d[[col]][!grepl(RE_ID, d[[col]])])
     if (length(ruins)) {
       recusar("valor invalido em '", col, "': ", paste(ruins, collapse = ", "),
@@ -189,16 +189,18 @@ read_design = function(path) {
 # fundiria dois grupos numa amostra so. Recusa.
 biological_table = function(d) {
   if (!"biosample" %in% names(d)) d$biosample = d$sample
-  cols = intersect(c("condition", "individual"), names(d))
+  # batch tambem e atributo da amostra BIOLOGICA: as contagens das replicas
+  # tecnicas sao somadas numa coluna so, que nao carrega dois batches.
+  cols = intersect(c("condition", "individual", "batch"), names(d))
   conflito = d %>%
     group_by(biosample) %>%
     summarise(across(all_of(cols), ~ n_distinct(.x)), .groups = "drop") %>%
     filter(if_any(all_of(cols), ~ .x > 1))
   if (nrow(conflito)) {
-    recusar("replicas tecnicas da mesma amostra biologica com condicao ou individuo diferentes: ",
+    recusar("replicas tecnicas da mesma amostra biologica com condicao, individuo ou batch diferentes: ",
             paste(conflito$biosample, collapse = ", "),
-            ". Linhas com o mesmo 'biosample' precisam ter a mesma condition",
-            if ("individual" %in% cols) " e o mesmo individual" else "", ".")
+            ". Linhas com o mesmo 'biosample' precisam concordar em: ",
+            paste(cols, collapse = ", "), ".")
   }
   # Um biosample com o mesmo nome de uma unidade que nao e dele confunde o leitor
   # do resultado (a coluna do resultado se chama como uma unidade que foi somada
@@ -289,17 +291,37 @@ build_model = function(bio, reference, min_reps = 2) {
              paste(so_um$individual_original, collapse = ", "),
              "). Eles nao contribuem para nenhum contraste no modelo pareado.")
     }
-    formula = ~ individual + condition
-  } else {
-    formula = ~ condition
   }
+
+  # batch: covariavel aditiva (lote de diferenciacao, de extracao, de
+  # biblioteca). Um nivel so e IGNORADO com aviso: a constante e absorvida pelo
+  # intercepto e nao muda nada; recusar obrigaria a apagar uma coluna correta.
+  usa_batch = "batch" %in% names(coldata)
+  if (usa_batch && n_distinct(coldata$batch) < 2) {
+    avisar("'batch' tem um nivel so; a coluna sera ignorada.")
+    usa_batch = FALSE
+  }
+  if (usa_batch) {
+    coldata$batch_original = coldata$batch
+    coldata$batch = factor(paste0("lote", as.integer(factor(coldata$batch))))
+  }
+  fatores = c(if (usa_batch) "batch", if (pareado) "individual", "condition")
+  formula = as.formula(paste("~", paste(fatores, collapse = " + ")))
 
   mm = model.matrix(formula, data = coldata)
   posto = qr(mm)$rank
   if (posto < ncol(mm)) {
-    recusar("o desenho nao e estimavel (posto ", posto, " de ", ncol(mm), " coeficientes): ",
-            "alguma combinacao de individuo e condicao esta confundida. ",
-            "Confira se cada individuo pareado aparece em pelo menos duas condicoes.")
+    # Diz QUAL par de fatores esta confundido, em vez de so "nao estimavel".
+    culpados = character(0)
+    pares = if (length(fatores) >= 2) utils::combn(fatores, 2, simplify = FALSE) else list()
+    for (par in pares) {
+      m2 = model.matrix(as.formula(paste("~", paste(par, collapse = " + "))), data = coldata)
+      if (qr(m2)$rank < ncol(m2)) culpados = c(culpados, paste0("'", par[1], "' com '", par[2], "'"))
+    }
+    recusar("o desenho nao e estimavel (posto ", posto, " de ", ncol(mm), " coeficientes). ",
+            if (length(culpados)) paste0("Confundido: ", paste(culpados, collapse = "; "), ". ") else "",
+            "Quando cada nivel de um fator cai num unico nivel do outro, o modelo nao separa ",
+            "os dois efeitos: corrija a tabela ou remova uma das colunas.")
   }
   gl_resid = nrow(mm) - posto
   if (gl_resid < 1) {
@@ -308,6 +330,7 @@ build_model = function(bio, reference, min_reps = 2) {
             "Faltam replicas biologicas.")
   }
   list(coldata = coldata, formula = formula, reference = ref, pareado = pareado,
+       batch = usa_batch, fatores = fatores,
        gl_residuo = gl_resid, levels = levels(coldata$condition))
 }
 

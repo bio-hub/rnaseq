@@ -3,6 +3,7 @@
 
 import csv
 import itertools
+from fractions import Fraction
 import os
 import re
 import sys
@@ -227,7 +228,7 @@ RSEM_STRANDEDNESS = _RSEM_STRAND[STRANDEDNESS]
 # uma fonte so para os nomes de arquivo que a regra declara como saida.
 #------------------------------------------------------------------------------
 _DEG_COLS_OBRIG = ("sample", "condition")
-_DEG_COLS_OPC = ("individual", "biosample")
+_DEG_COLS_OPC = ("individual", "batch", "biosample")
 # Mesmas regex do deg_helpers.R. \Z e nao $: em Python $ casa antes de um \n final.
 _RE_NIVEL = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,39}\Z")
 _RE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\Z")
@@ -312,32 +313,54 @@ def _contrastes(spec, niveis, ref):
     return pares
 
 
-def _conexo(arestas):
-    """O grafo bipartido individuo<->condicao e conexo?
+def _posto(linhas):
+    """Posto de uma matriz pequena, por eliminacao gaussiana em fracoes exatas.
 
-    Para ~ individual + condition, a matriz de desenho tem posto completo se e
-    so se este grafo e conexo: cada componente desconexo acrescenta uma
-    combinacao linear nao identificavel. Evita depender de numpy no parse.
+    As matrizes de desenho sao de 0/1 e tem poucas dezenas de linhas: a conta
+    exata e instantanea e nao tem tolerancia numerica para errar. Python puro
+    de proposito: o numpy so existe na imagem como dependencia transitiva
+    (do multiqc), e o parse nao deve depender de algo que pode sumir num
+    rebuild. Com dois fatores de bloqueio (batch e individual), a checagem por
+    conectividade de grafo usada antes deixa de bastar.
     """
-    pai = {}
+    m = [[Fraction(x) for x in l] for l in linhas]
+    posto, ncol = 0, len(m[0]) if m else 0
+    for c in range(ncol):
+        piv = next((r for r in range(posto, len(m)) if m[r][c] != 0), None)
+        if piv is None:
+            continue
+        m[posto], m[piv] = m[piv], m[posto]
+        for r in range(len(m)):
+            if r != posto and m[r][c] != 0:
+                f = m[r][c] / m[posto][c]
+                m[r] = [a - f * b for a, b in zip(m[r], m[posto])]
+        posto += 1
+    return posto
 
-    def raiz(x):
-        pai.setdefault(x, x)
-        while pai[x] != x:
-            pai[x] = pai[pai[x]]
-            x = pai[x]
-        return x
 
-    for a, b in arestas:
-        pai[raiz(("i", a))] = raiz(("c", b))
-    return len({raiz(x) for x in list(pai)}) == 1
+def _matriz_desenho(bio, fatores, niveis_cond):
+    """Matriz de desenho com codificacao de tratamento, como o model.matrix do R.
+
+    `fatores` e a lista de colunas na ordem da formula (batch, individual,
+    condition). Cada fator entra com nivel-1 indicadoras; a condicao usa a
+    ordem `niveis_cond` (referencia primeiro), os demais ordem de codigo.
+    Devolve (linhas, nomes das colunas).
+    """
+    nomes, cols = ["(Intercept)"], []
+    for f in fatores:
+        niveis = niveis_cond if f == "condition" else sorted({b[f] for b in bio.values()})
+        for nv in niveis[1:]:
+            nomes.append(f"{f}{nv}")
+            cols.append((f, nv))
+    linhas = [[1] + [1 if b[f] == nv else 0 for f, nv in cols] for b in bio.values()]
+    return linhas, nomes
 
 
 def deg_plan(cfg, samples):
     """Decide, no parse, se a DEG roda e com quais contrastes.
 
     Devolve dict: on (bool), motivo (str), contrasts [(num, den)], ids [str],
-    lrt (bool), pareado (bool), reference (str).
+    lrt (bool), pareado (bool), reference (str) e, quando roda, batch (bool).
     """
     deg = cfg.get("deg_analysis") or {}
     if not deg.get("enabled", False):
@@ -360,16 +383,31 @@ def deg_plan(cfg, samples):
 
     pareado = "individual" in regs[0]
     # Replicas tecnicas: linhas com o mesmo biosample viram UMA amostra biologica.
+    # condition, individual e batch sao atributos da amostra BIOLOGICA: as
+    # contagens das replicas tecnicas sao somadas numa coluna so, que nao tem
+    # como carregar dois valores de batch. Replica tecnica com batch diferente
+    # da irma e recusada (se o "batch" e de sequenciamento, ele nao e o lote que
+    # esta coluna descreve; ver README).
+    atributos = [c for c in ("condition", "individual", "batch") if c in regs[0]]
     bio = {}
     for r in regs:
-        chave = (r["condition"], r.get("individual"))
+        chave = {c: r[c] for c in atributos}
         if bio.setdefault(r["biosample"], chave) != chave:
             raise _deg_erro(
-                f"replicas tecnicas de {r['biosample']!r} com condicao ou individuo diferentes."
+                f"replicas tecnicas de {r['biosample']!r} com "
+                + ", ".join(atributos) + " diferentes. Linhas com o mesmo 'biosample' "
+                "precisam concordar nessas colunas."
             )
+    # Batch com um nivel so e IGNORADO com aviso, nao recusado: uma constante
+    # nao muda o modelo (e absorvida pelo intercepto), e recusar obrigaria a
+    # apagar uma coluna que esta correta, so pouco informativa.
+    usa_batch = "batch" in atributos
+    if usa_batch and len({b["batch"] for b in bio.values()}) < 2:
+        sys.stderr.write("[deg] AVISO: 'batch' tem um nivel so; a coluna sera ignorada.\n")
+        usa_batch = False
     n_bio = {}
-    for cond, _ in bio.values():
-        n_bio[cond] = n_bio.get(cond, 0) + 1
+    for b in bio.values():
+        n_bio[b["condition"]] = n_bio.get(b["condition"], 0) + 1
     # sorted() do Python ordena por codigo de caractere, como o
     # sort(method = "radix") do deg_helpers.R. NAO trocar por ordenacao de locale.
     niveis = sorted(n_bio)
@@ -393,20 +431,33 @@ def deg_plan(cfg, samples):
     pares = _contrastes(deg.get("contrasts", "vs_reference"), niveis, ref)
 
     if pareado:
-        arestas = {(ind, cond) for cond, ind in bio.values()}
-        if not any(len({c for i2, c in arestas if i2 == i}) > 1 for i, _ in arestas):
+        por_ind = {}
+        for b in bio.values():
+            por_ind.setdefault(b["individual"], set()).add(b["condition"])
+        if all(len(c) < 2 for c in por_ind.values()):
             raise _deg_erro(
                 "nenhum individuo aparece em mais de uma condicao: 'individual' esta "
                 "confundido com 'condition'. Se as amostras nao sao pareadas, remova a coluna."
             )
-        if not _conexo(arestas):
-            raise _deg_erro(
-                "o desenho pareado nao e estimavel: ha grupos de individuos e condicoes "
-                "sem nenhuma ligacao entre si."
-            )
-        n_coef = len({i for _, i in bio.values()}) + len(niveis) - 1
-    else:
-        n_coef = len(niveis)
+
+    # Posto da matriz de desenho: o que o DESeq2 vai exigir. Quando falha, diz
+    # QUAL par de fatores esta confundido, em vez de "nao estimavel".
+    fatores = (["batch"] if usa_batch else []) + (["individual"] if pareado else []) + ["condition"]
+    linhas, nomes = _matriz_desenho(bio, fatores, niveis)
+    posto = _posto(linhas)
+    if posto < len(nomes):
+        culpados = []
+        for a, b in itertools.combinations(fatores, 2):
+            l2, n2 = _matriz_desenho(bio, [a, b], niveis)
+            if _posto(l2) < len(n2):
+                culpados.append(f"'{a}' com '{b}'")
+        raise _deg_erro(
+            f"o desenho nao e estimavel (posto {posto} de {len(nomes)} coeficientes). "
+            + ("Confundido: " + "; ".join(culpados) + ". " if culpados else "")
+            + "Quando cada nivel de um fator cai num unico nivel do outro, o modelo "
+            "nao separa os dois efeitos: corrija a tabela ou remova uma das colunas."
+        )
+    n_coef = posto
 
     min_reps = int(deg.get("min_reps", 2))
     poucos = {c: n for c, n in n_bio.items() if n < min_reps}
@@ -434,8 +485,9 @@ def deg_plan(cfg, samples):
     ids = [f"{n}_vs_{d}" for n, d in pares]
     sys.stderr.write(
         f"[deg] {len(regs)} unidades, {len(bio)} amostras biologicas, condicoes "
-        f"{', '.join(niveis)} (referencia {ref}), pareado={pareado}; "
+        f"{', '.join(niveis)} (referencia {ref}), pareado={pareado}, batch={usa_batch}; "
+        f"formula ~ {' + '.join(fatores)}, {n_coef} coeficientes, gl residuo {len(bio) - n_coef}; "
         f"contrastes: {', '.join(ids)}\n"
     )
     return {"on": True, "motivo": "", "contrasts": pares, "ids": ids, "lrt": lrt,
-            "pareado": pareado, "reference": ref}
+            "pareado": pareado, "batch": usa_batch, "reference": ref}
