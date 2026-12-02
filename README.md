@@ -357,6 +357,9 @@ contraste `case_vs_control`.
 **Contrastes** (no `config.yaml`): `deg_analysis.reference` e a condicao de referencia
 (obrigatoria fora do desenho `case/control`; nao ha default alfabetico). `deg_analysis.contrasts`
 aceita `vs_reference` (padrao), `all_pairs` ou lista `[[numerador, denominador], ...]`.
+Cada contraste vira arquivos `<numerador>_vs_<denominador>.*`; dois contrastes que dariam o mesmo
+nome sao recusados no parse (ex.: com as condicoes `a_vs`, `b`, `a` e `vs_b`, os pares `a_vs:b` e
+`a:vs_b` dariam os dois `a_vs_vs_b`). Evite condicao que comece com `vs_` ou termine com `_vs`.
 
 **O que e decidido no parse** (`common.smk`, `deg_plan`), antes de qualquer alinhamento:
 
