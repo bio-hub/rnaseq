@@ -12,6 +12,8 @@
 #   sample      obrigatoria  nome da unidade (o prefixo do _1.fastq.gz)
 #   condition   obrigatoria  grupo experimental
 #   individual  opcional     doador/paciente/bloco; presente => ~ individual + condition
+#   batch       opcional     lote (diferenciacao, extracao, biblioteca); covariavel aditiva:
+#                            ~ batch [+ individual] + condition
 #   biosample   opcional     amostra biologica; linhas com o mesmo valor sao replicas
 #                            tecnicas e sao SOMADAS antes do teste
 #
@@ -51,9 +53,9 @@ if (opt$lrt && length(model$levels) < 3) {
   opt$lrt = FALSE
 }
 
-cat(sprintf("unidades: %d | amostras biologicas: %d | condicoes: %s | referencia: %s | pareado: %s | gl residuo: %d\n",
+cat(sprintf("unidades: %d | amostras biologicas: %d | condicoes: %s | referencia: %s | pareado: %s | batch: %s | formula: %s | gl residuo: %d\n",
             nrow(tb$units), nrow(tb$bio), paste(model$levels, collapse = ","),
-            model$reference, model$pareado, model$gl_residuo))
+            model$reference, model$pareado, model$batch, deparse(model$formula), model$gl_residuo))
 cat("contrastes: ", paste(contrasts$id, collapse = ", "), "\n", sep = "")
 
 # --- 2. contagens + colapso de replicas tecnicas ----------------------------
@@ -108,7 +110,9 @@ dds_por_referencia = function(ref) {
 
 dds_lrt = NULL
 if (opt$lrt) {
-  reduced = if (model$pareado) ~ individual else ~ 1
+  # Reduzido = tudo menos a condicao (batch e individual continuam).
+  bloqueio = setdiff(model$fatores, "condition")
+  reduced = if (length(bloqueio)) as.formula(paste("~", paste(bloqueio, collapse = " + "))) else ~ 1
   dds_lrt = DESeq(dds, test = "LRT", reduced = reduced, quiet = TRUE)
 }
 
@@ -236,7 +240,8 @@ if (opt$lrt) {
 
 write_tab(manifest, "contrasts.tsv")
 design_used = as.data.frame(colData(dds))[, intersect(
-  c("biosample", "condition", "individual_original", "individual", "units", "sizeFactor"),
+  c("biosample", "condition", "individual_original", "individual", "batch_original", "batch",
+    "units", "sizeFactor"),
   names(colData(dds)))]
 write_tab(design_used, "design_used.tsv")
 write_tab(tibble::rownames_to_column(as.data.frame(counts(dds, normalized = TRUE)), "gene_symbol"),
