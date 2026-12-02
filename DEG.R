@@ -42,6 +42,27 @@ suppressPackageStartupMessages({
 opt = parse_args(commandArgs(trailingOnly = TRUE))
 cat("DEG.R iniciado ", format(Sys.time()), "\n", sep = "")
 
+# Pacote do shrinkage ANTES de qualquer conta. O parse do Snakemake nao tem
+# como conferir isto (roda fora da imagem); aqui custa um segundo, e no laco
+# dos contrastes custava o DESeq() inteiro.
+if (!opt$shrink %in% c("none", "normal") && !requireNamespace(opt$shrink, quietly = TRUE)) {
+  recusar("shrink = '", opt$shrink, "' pedido, mas o pacote nao esta no ambiente.")
+}
+
+# deg/ contem SO o que esta execucao escreve. Um work_dir reaproveitado podia
+# ter tabelas de outro conjunto de contrastes, que o export entregava junto e
+# a conferencia acusava como DIVERGE. Apaga so os nomes que este script
+# produz (*.tsv, run_info.txt) e o aviso de DEG desligada.
+if (dir.exists(opt$outdir)) {
+  velhos = c(list.files(opt$outdir, pattern = "\\.tsv$", full.names = TRUE),
+             file.path(opt$outdir, c("run_info.txt", "DEG_DESLIGADA.txt")))
+  velhos = velhos[file.exists(velhos)]
+  if (length(velhos)) {
+    cat("removendo ", length(velhos), " arquivo(s) de execucao anterior em ", opt$outdir, "\n", sep = "")
+    unlink(velhos)
+  }
+}
+
 # --- 1. desenho -------------------------------------------------------------
 design_units = read_design(opt$design)
 tb = biological_table(design_units)
@@ -180,9 +201,6 @@ for (i in seq_len(nrow(contrasts))) {
   tab = annotate(res)
 
   if (opt$shrink != "none") {
-    if (opt$shrink != "normal" && !requireNamespace(opt$shrink, quietly = TRUE)) {
-      recusar("shrink = '", opt$shrink, "' pedido, mas o pacote nao esta no ambiente.")
-    }
     # LFC encolhido e para ORDENAR e VISUALIZAR; o teste (pvalue/padj) continua
     # sendo o do results(). apeglm so aceita coef, nao contraste arbitrario.
     shr = if (opt$shrink == "apeglm") {

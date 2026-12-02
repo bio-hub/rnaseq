@@ -108,16 +108,23 @@ esac
 
 echo
 echo "[4/4] DEG, se houver"
-if [ -f "$WORK/rdata/DEG.RData" ]; then
+# deg/ no destino e reconstruido a cada export: arquivo de uma corrida anterior
+# (outro conjunto de contrastes, ou a DEG ligada antes e desligada agora) seria
+# entregue como se fosse desta, e a conferencia abaixo daria DIVERGE.
+# DEG_LIGADA vem do Snakefile (params.deg_on). Sem ela (script chamado a mao),
+# vale o comportamento antigo: entrega o que houver no work_dir.
+rm -rf -- "$FINAL/deg"
+rm -f -- "$FINAL/rdata/DEG.RData"
+if [ "${DEG_LIGADA:-1}" = "1" ] && [ -f "$WORK/rdata/DEG.RData" ]; then
     mkdir -p "$FINAL/rdata"
-    cp -u "$WORK/rdata/DEG.RData" "$FINAL/rdata/" && echo "  DEG.RData: ok"
+    cp "$WORK/rdata/DEG.RData" "$FINAL/rdata/" && echo "  DEG.RData: ok"
+    # Tabelas por contraste, manifesto e procedencia. O DEG.R limpa o proprio
+    # deg/ no inicio, entao o work_dir so tem o que esta corrida escreveu.
+    copiar "$WORK/deg" "$FINAL/deg" "tabelas DEG"     "*.tsv"
+    copiar "$WORK/deg" "$FINAL/deg" "procedencia DEG" "run_info.txt"
 else
     echo "  (DEG desligado ou ausente)"
 fi
-# Tabelas por contraste (deg/<num>_vs_<den>.deg.tsv e .reactome.tsv), o
-# manifesto contrasts.tsv e a procedencia run_info.txt.
-copiar "$WORK/deg" "$FINAL/deg" "tabelas DEG"   "*.tsv"
-copiar "$WORK/deg" "$FINAL/deg" "procedencia DEG" "run_info.txt"
 # DEG pedida e desligada no parse (poucas replicas biologicas): a explicacao
 # vai junto do resultado. A variavel vem do Snakefile (params.deg_off).
 if [ -n "${DEG_DESLIGADA:-}" ]; then
@@ -154,8 +161,8 @@ echo "  juncoes STAR:   $n_sj no destino, $n_sj_orig na origem"
 [ "$n_sj" -eq "$n_sj_orig" ] || { echo "  DIVERGE"; falhou=1; }
 
 # Uma tabela .deg.tsv e uma .reactome.tsv por linha do manifesto (menos o cabecalho).
-if [ -f "$WORK/deg/contrasts.tsv" ]; then
-    n_ct=$(( $(wc -l < "$WORK/deg/contrasts.tsv") - 1 ))
+if [ -f "$FINAL/deg/contrasts.tsv" ]; then
+    n_ct=$(( $(wc -l < "$FINAL/deg/contrasts.tsv") - 1 ))
     n_deg=$(find "$FINAL/deg" -name "*.deg.tsv" -type f 2>/dev/null | wc -l)
     n_rea=$(find "$FINAL/deg" -name "*.reactome.tsv" -type f 2>/dev/null | wc -l)
     echo "  DEG: $n_ct contraste(s); $n_deg tabela(s) DEG e $n_rea Reactome no destino"
