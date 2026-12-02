@@ -134,7 +134,8 @@ Tudo em `config.yaml`. Os campos que mais importam:
 | `output.keep_bams`, `cleanup_scratch`, `local_scratch` | o que exportar, o que apagar, onde ficam temporarios |
 | `fix_read_group` | rede de seguranca do `@RG` (ver "Read group") |
 | `threads.*` / `mem_mb.*` / `runtime_min.*` | recursos por rule (`runtime_min` so vale no SLURM) |
-| `deg_analysis.*` | liga/desliga a etapa, design experimental, alpha e limiar de log2FC |
+| `strandedness` | fita da biblioteca (`unstranded`/`forward`/`reverse`): RSEM e coluna do `ReadsPerGene` lida pelo DEG |
+| `deg_analysis.*` | liga/desliga a etapa, desenho, referencia, contrastes, alpha, limiar e modo do log2FC, LRT, shrinkage, minimo de replicas |
 
 Para rodar em outra maquina, caminho ou lote, **nao edite o `config.yaml` versionado**:
 crie um `config.local.yaml` (ja no `.gitignore`) so com o que muda, e passe os dois:
@@ -216,7 +217,7 @@ O `_SJ.out.tab` de cada amostra e exportado de qualquer forma, o que mantem a de
 work_dir  (scratch)  /mnt/scratch-shared/{user}/{project}/
     clean/ mapped/ counts/ logs/ rdata/ tmp/       <- intermediarios
 final_dir (duravel)  results/   (relativo ao diretorio de trabalho, ou caminho absoluto)
-    counts/ logs/ mapped/ rdata/  .export_done     <- entregaveis
+    counts/ logs/ mapped/ rdata/ deg/  .export_done  <- entregaveis
 ```
 
 `rule all` pede `final_dir/.export_done`: enquanto a sentinela nao existe, o workflow nao
@@ -227,7 +228,8 @@ O que o export (`scripts/export_results.sh`) copia:
 - `counts/`: `*_ReadsPerGene.out.tab`, `*.genes.results`, `*.isoforms.results`, `*_SJ.out.tab`, e `{amostra}.stat/` (modelo do RSEM)
 - `logs/`: `multiqc_report.html` (+ `_data`), `*_Log.final.out`, JSON do fastp, `.cnt` do RSEM
 - `mapped/`: depende de `keep_bams` (abaixo)
-- `rdata/DEG.RData`, se a etapa de DEG rodou
+- `rdata/DEG.RData` e `deg/` (uma tabela por contraste), se a etapa de DEG rodou;
+  `deg/DEG_DESLIGADA.txt` com o motivo, se ela foi pedida e desligada no parse
 
 e verifica por **conteudo** (nao existencia): nenhum arquivo de zero bytes, mesma contagem de
 `genes.results`/`SJ.out.tab` na origem e no destino, e `samtools quickcheck` em 5 BAMs
@@ -299,7 +301,7 @@ do `interomics_snakemake` (`/home/ronald/Documentos/ronald/interomics_snakemake`
 ├── profiles/local/            # execucao local (padrao)
 ├── profiles/slurm/            # execucao via SLURM
 ├── metadata/                  # exp_design.csv (dado do projeto)
-├── DEG.R  ETL_gene_info.R
+├── DEG.R  deg_helpers.R  ETL_gene_info.R
 ├── misc/                      # SRA, @RG, BAMs e insumos do variant calling (ver abaixo)
 ├── documentation/             # runbooks e referencia unificada
 ├── samples/                   # FASTQ de entrada
@@ -316,25 +318,66 @@ do `interomics_snakemake` (`/home/ronald/Documentos/ronald/interomics_snakemake`
 6. **run_deg_analysis** - DESeq2 + ReactomePA (desligue com `deg_analysis.enabled: false`)
 7. **export_results** - copia entregaveis para o `final_dir` e escreve `.export_done`
 
-> **Atencao ao `run_deg_analysis`.** O `deg_analysis.enabled` e `true` no `config.yaml`, mas o
-> `DEG.R` ainda le `./output/counts` e grava `./output/rdata/DEG.RData` (caminhos relativos ao
-> diretorio atual), enquanto o workflow agora escreve contagens no `work_dir`. Com o `work_dir`
-> padrao a etapa **nao encontra as contagens**. Todos os lotes de producao rodaram com
-> `deg_analysis.enabled: false` (o DEG so faz sentido com os lotes juntos). Trate a etapa
-> como pendente de ajuste em `DEG.R` antes de liga-la.
-
 ## Design experimental
 
-`metadata/exp_design.csv`, no formato de `metadata/exp_design.example.csv`:
+`metadata/exp_design.csv` (caminho em `deg_analysis.experiment_design_path`). **Uma linha por
+unidade sequenciada** (um par `_1/_2.fastq.gz`):
+
+| Coluna | | Significado |
+|---|---|---|
+| `sample` | obrigatoria | prefixo do FASTQ (`SRR..._1.fastq.gz` -> `SRR...`) |
+| `condition` | obrigatoria | grupo. Comeca com letra; so letras, numeros e `_`; sem `_vs_`; ate 40 caracteres |
+| `individual` | opcional | doador/paciente/bloco. Presente => modelo pareado `~ individual + condition` |
+| `biosample` | opcional | amostra biologica. Linhas com o mesmo valor sao **replicas tecnicas** e tem as contagens **somadas** (`DESeq2::collapseReplicates`) antes do teste |
+
+Coluna opcional, se existe, e preenchida em todas as linhas. Coluna com outro nome e **recusada**
+(um `paciente` no lugar de `individual` faria a analise sair nao-pareada sem aviso).
 
 ```csv
-sample,condition
-SRR00000001,control
-SRR00000003,case
+sample,condition,individual,biosample
+I1_antes_L1,antes,1,I1_antes
+I1_antes_L2,antes,1,I1_antes
+I1_depois_L1,depois,1,I1_depois
+I2_antes_L1,antes,2,I2_antes
+I2_depois_L1,depois,2,I2_depois
 ```
 
-Os valores de `condition` precisam ser `control` e `case` - o contraste esta fixo no
-`DEG.R`. Cada grupo precisa de pelo menos 2 amostras. O arquivo e dado do projeto e esta no `.gitignore`.
+Exemplos: `metadata/exp_design.pareado.example.csv` (pareado + tecnico) e
+`metadata/exp_design.example.csv` (legado). O formato antigo (`sample,condition` com `case`/`control`) continua valendo: referencia `control`,
+contraste `case_vs_control`.
+
+**Contrastes** (no `config.yaml`): `deg_analysis.reference` e a condicao de referencia
+(obrigatoria fora do desenho `case/control`; nao ha default alfabetico). `deg_analysis.contrasts`
+aceita `vs_reference` (padrao), `all_pairs` ou lista `[[numerador, denominador], ...]`.
+
+**O que e decidido no parse** (`common.smk`, `deg_plan`), antes de qualquer alinhamento:
+
+- desenho invalido (coluna desconhecida, condicao com nome invalido, amostra sem FASTQ ou FASTQ sem
+  linha, replica tecnica com condicao diferente da irma, individuo confundido com condicao,
+  contraste com condicao inexistente, sem graus de liberdade) -> **o workflow nao comeca**
+  (`WorkflowError` com a mensagem);
+- condicao com menos de `deg_analysis.min_reps` (padrao 2) **replicas biologicas** -> a DEG e
+  **desligada**, com aviso no log; quantificacao roda e e entregue, e
+  `results/deg/DEG_DESLIGADA.txt` explica o motivo.
+
+O `DEG.R` repete todas as checagens (ultima barreira) e sai com status 2 e `ERRO DE DESENHO:`
+quando recusa.
+
+**Limiar de log2FC** (`lfc_threshold`, padrao 1) tem dois significados, escolhidos por `lfc_mode`:
+`filtro` (padrao) = `padj < alpha` no teste de LFC = 0 **e** `|log2FC| >= limiar`, o criterio usual
+dos artigos; `teste` = o limiar entra no teste (`results(lfcThreshold=)`, H0: `|LFC| <= limiar`),
+bem mais conservador com poucas replicas (era o que o `DEG.R` antigo fazia).
+
+**Saidas** em `deg/`: `contrasts.tsv` (manifesto, um contraste por linha com contagem de DEGs),
+`<num>_vs_<den>.deg.tsv` (todos os genes testados, com `log2FoldChange_shrunk` do apeglm,
+`significant` e `direction`), `<num>_vs_<den>.reactome.tsv` (pode ter so o cabecalho),
+`LRT_condition.tsv` (so com `lrt: true`), `design_used.tsv`, `normalized_counts.tsv` e
+`run_info.txt` (parametros + `sessionInfo()`).
+
+O apeglm so encolhe coeficientes do modelo; para um contraste sem a referencia no denominador
+(ex.: `tratB_vs_tratA`), o `DEG.R` refaz o teste de Wald com o denominador como referencia
+(`relevel` + `nbinomWaldTest`, mesmas dispersoes). O arquivo de desenho e dado do projeto e esta
+no `.gitignore`.
 
 ## Scripts auxiliares (`misc/`)
 
