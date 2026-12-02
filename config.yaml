@@ -177,7 +177,7 @@ deg_analysis:
   # Teste omnibus entre todas as condicoes (so com 3+). Sem direcao: triagem.
   lrt: false
   # Encolhimento do log2FC (coluna log2FoldChange_shrunk; o teste nao muda):
-  # apeglm | normal | ashr | none. ashr nao esta no ambiente.
+  # apeglm | normal | none. (ashr e recusado no parse: nao esta na imagem.)
   shrink: "apeglm"
   # Gene entra no teste se tiver >= min_count leituras em pelo menos tantas
   # amostras biologicas quanto o menor grupo.

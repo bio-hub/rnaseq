@@ -238,10 +238,86 @@ def _deg_erro(msg):
     return WorkflowError("[deg] desenho experimental invalido: " + msg)
 
 
+def _deg_cfg_erro(msg):
+    return WorkflowError("[deg] configuracao invalida: " + msg)
+
+
+# Mesma lista do parse_args do deg_helpers.R. bool("false") e True em Python:
+# sem isto, `lrt: "false"` (string, como chega de um YAML escrito a mao ou de
+# um formulario) LIGAVA o teste.
+_VERDADEIRO = {"true", "1", "yes", "sim"}
+_FALSO = {"false", "0", "no", "nao"}
+
+
+def _bool_cfg(nome, v, default):
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    t = str(v).strip().lower()
+    if t in _VERDADEIRO:
+        return True
+    if t in _FALSO:
+        return False
+    raise _deg_cfg_erro(f"{nome} = {v!r}: use true ou false.")
+
+
+def _num_cfg(nome, v, minimo, maximo, inteiro=False):
+    """Numero dentro do intervalo do parse_args do R, ja normalizado.
+
+    O valor normalizado (repr do float/int) e o que vai ao shell: nada do que
+    o usuario escreveu chega la como texto.
+    """
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        raise _deg_cfg_erro(f"{nome} = {v!r} nao e numero.") from None
+    if x != x or not (minimo <= x <= maximo):  # x != x: NaN
+        raise _deg_cfg_erro(f"{nome} = {v!r} fora do intervalo [{minimo}, {maximo}].")
+    if inteiro:
+        if x != int(x):
+            raise _deg_cfg_erro(f"{nome} = {v!r} precisa ser inteiro.")
+        return int(x)
+    return x
+
+
+def deg_params(cfg):
+    """Parametros da DEG validados e normalizados para o shell da regra.
+
+    Validados SEMPRE que a DEG esta ligada, antes de qualquer alinhamento, com
+    os mesmos conjuntos e intervalos do parse_args do deg_helpers.R. Nenhum
+    valor deste dict e texto livre do usuario: enum fechado ou numero
+    reformatado. A regra ainda cita tudo com :q (defesa em profundidade).
+
+    `shrink` nao aceita ashr: o pacote nao esta na imagem, e o parse roda FORA
+    da imagem, entao nao tem como perguntar ao R se o pacote existe. O DEG.R
+    confere com requireNamespace logo depois de ler os argumentos.
+    """
+    deg = cfg.get("deg_analysis") or {}
+    lfc_mode = str(deg.get("lfc_mode", "filtro"))
+    if lfc_mode not in ("filtro", "teste"):
+        raise _deg_cfg_erro(f"lfc_mode = {lfc_mode!r}: use filtro ou teste.")
+    shrink = str(deg.get("shrink", "apeglm"))
+    if shrink not in ("none", "normal", "apeglm"):
+        raise _deg_cfg_erro(f"shrink = {shrink!r}: use apeglm, normal ou none.")
+    return {
+        "alpha": _num_cfg("alpha", deg.get("alpha", 0.05), 1e-6, 0.5),
+        "lfc_threshold": _num_cfg("lfc_threshold", deg.get("lfc_threshold", 1), 0, 10),
+        "lfc_mode": lfc_mode,
+        "shrink": shrink,
+        "min_count": _num_cfg("min_count", deg.get("min_count", 10), 0, 1e6),
+        "min_reps": _num_cfg("min_reps", deg.get("min_reps", 2), 2, 100, inteiro=True),
+        "lrt": _bool_cfg("lrt", deg.get("lrt"), False),
+    }
+
+
 def _ler_desenho(path):
     if not os.path.isfile(path):
         raise _deg_erro(f"tabela nao encontrada: {path}")
-    with open(path, newline="") as fh:
+    # utf-8-sig: CSV salvo pelo Excel comeca com BOM, e sem isto o cabecalho
+    # vira "\ufeffsample" e a tabela e recusada por falta da coluna sample.
+    # O readr do R ja descarta o BOM; os dois lados precisam ler igual.
+    with open(path, newline="", encoding="utf-8-sig") as fh:
         linhas = list(csv.reader(fh))
     linhas = [[c.strip() for c in l] for l in linhas if any(c.strip() for c in l)]
     if len(linhas) < 2:
@@ -360,12 +436,14 @@ def deg_plan(cfg, samples):
     """Decide, no parse, se a DEG roda e com quais contrastes.
 
     Devolve dict: on (bool), motivo (str), contrasts [(num, den)], ids [str],
-    lrt (bool), pareado (bool), reference (str) e, quando roda, batch (bool).
+    lrt (bool), pareado (bool), reference (str), params (dict de deg_params, ou
+    None com a DEG desligada) e, quando roda, batch (bool).
     """
     deg = cfg.get("deg_analysis") or {}
-    if not deg.get("enabled", False):
+    if not _bool_cfg("enabled", deg.get("enabled"), False):
         return {"on": False, "motivo": "deg_analysis.enabled = false", "contrasts": [],
-                "ids": [], "lrt": False, "pareado": False, "reference": ""}
+                "ids": [], "lrt": False, "pareado": False, "reference": "", "params": None}
+    params = deg_params(cfg)
 
     regs = _ler_desenho(deg.get("experiment_design_path") or "")
     amostras = [r["sample"] for r in regs]
@@ -405,6 +483,16 @@ def deg_plan(cfg, samples):
     if usa_batch and len({b["batch"] for b in bio.values()}) < 2:
         sys.stderr.write("[deg] AVISO: 'batch' tem um nivel so; a coluna sera ignorada.\n")
         usa_batch = False
+    # Um biosample com o nome de uma unidade que NAO e dele: a coluna do
+    # resultado levaria o nome de uma unidade que foi somada a outra. O R ja
+    # recusava (deg_helpers.R), mas so depois do alinhamento.
+    sobrepoe = sorted({r["biosample"] for r in regs}
+                      & {r["sample"] for r in regs if r["biosample"] != r["sample"]})
+    if sobrepoe:
+        raise _deg_erro(
+            "'biosample' com o mesmo nome de uma unidade de outra amostra: "
+            + ", ".join(sobrepoe) + "."
+        )
     n_bio = {}
     for b in bio.values():
         n_bio[b["condition"]] = n_bio.get(b["condition"], 0) + 1
@@ -459,7 +547,7 @@ def deg_plan(cfg, samples):
         )
     n_coef = posto
 
-    min_reps = int(deg.get("min_reps", 2))
+    min_reps = params["min_reps"]
     poucos = {c: n for c, n in n_bio.items() if n < min_reps}
     if poucos:
         motivo = (
@@ -473,7 +561,7 @@ def deg_plan(cfg, samples):
             "[deg] A quantificacao (STAR/RSEM) roda e e entregue normalmente.\n"
         )
         return {"on": False, "motivo": motivo, "contrasts": [], "ids": [],
-                "lrt": False, "pareado": pareado, "reference": ref}
+                "lrt": False, "pareado": pareado, "reference": ref, "params": params}
 
     if len(bio) - n_coef < 1:
         raise _deg_erro(
@@ -481,7 +569,7 @@ def deg_plan(cfg, samples):
             f"biologicas para {n_coef} coeficientes)."
         )
 
-    lrt = bool(deg.get("lrt", False)) and len(niveis) >= 3
+    lrt = params["lrt"] and len(niveis) >= 3
     ids = [f"{n}_vs_{d}" for n, d in pares]
     sys.stderr.write(
         f"[deg] {len(regs)} unidades, {len(bio)} amostras biologicas, condicoes "
@@ -490,4 +578,4 @@ def deg_plan(cfg, samples):
         f"contrastes: {', '.join(ids)}\n"
     )
     return {"on": True, "motivo": "", "contrasts": pares, "ids": ids, "lrt": lrt,
-            "pareado": pareado, "batch": usa_batch, "reference": ref}
+            "pareado": pareado, "batch": usa_batch, "reference": ref, "params": params}

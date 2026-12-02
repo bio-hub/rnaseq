@@ -8,6 +8,7 @@
 
 import glob
 import os
+import re
 
 from snakemake.utils import min_version
 from snakemake.exceptions import WorkflowError
@@ -43,6 +44,16 @@ SAMPLES = sorted(
     os.path.basename(f).replace("_1.fastq.gz", "")
     for f in glob.glob(f"{SAMPLES_DIR}/*_1.fastq.gz")
 )
+
+# Nome de amostra entra em caminho e em comando de shell de todas as regras.
+# Mesmo conjunto que o portal ja impoe (letras, numeros, ponto, hifen, mais e
+# sublinhado): um FASTQ chamado `a$(x)_1.fastq.gz` para aqui, no parse.
+_RUINS = [s for s in SAMPLES if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\Z", s)]
+if _RUINS:
+    raise WorkflowError(
+        "nome de amostra invalido (use letras, numeros, ponto, hifen, mais ou "
+        "sublinhado): " + ", ".join(repr(x) for x in _RUINS[:5])
+    )
 
 # Decidido no parse, a partir da tabela de desenho (common.smk, deg_plan): se a
 # DEG roda, e com quais contrastes. Desenho invalido para aqui, em segundos.
@@ -135,7 +146,7 @@ rule map_reads:
         # O STAR cria _STARtmp AO LADO do outFileNamePrefix quando nao se passa
         # --outTmpDir, ou seja no volume compartilhado. Ele exige que o
         # diretorio NAO exista, dai o rm -rf antes.
-        mkdir -p {params.tmp_dir}
+        mkdir -p {params.tmp_dir:q}
         rm -rf {params.tmp_dir}/{wildcards.sample}_STARtmp
 
         STAR --genomeDir {params.genome_dir} \
@@ -244,18 +255,18 @@ rule quantify_transcripts:
 
         rsem-calculate-expression \
             --seed 1954 \
-            --temporary-folder {params.tmp_dir}/{wildcards.sample}.rsemtmp \
+            --temporary-folder {params.tmp_dir:q}/{wildcards.sample:q}.rsemtmp \
             -p {threads} \
             --paired-end \
-            --strandedness {params.strandedness} \
+            --strandedness {params.strandedness:q} \
             --alignments \
             --no-bam-output \
             --append-names \
-            {input.bam} \
-            {params.index_prefix} \
-            {params.counts_dir}/{wildcards.sample} 2> {log}
+            {input.bam:q} \
+            {params.index_prefix:q} \
+            {params.counts_dir:q}/{wildcards.sample:q} 2> {log:q}
 
-        cp {params.counts_dir}/{wildcards.sample}.stat/{wildcards.sample}.cnt {output.cnt}
+        cp {params.counts_dir:q}/{wildcards.sample:q}.stat/{wildcards.sample:q}.cnt {output.cnt:q}
         """
 
 
@@ -301,6 +312,10 @@ def _deg_outputs():
 
 
 DEG_OUT = _deg_outputs()
+# Com a DEG desligada a regra nao entra no DAG, mas os params sao avaliados no
+# parse do mesmo jeito: defaults inertes, nunca o texto do config.
+DEG_P = DEG["params"] or {"alpha": 0.05, "lfc_threshold": 1, "lfc_mode": "filtro",
+                          "shrink": "apeglm", "min_count": 10, "min_reps": 2, "lrt": False}
 
 
 rule run_deg_analysis:
@@ -311,15 +326,17 @@ rule run_deg_analysis:
     output:
         **DEG_OUT,
     params:
-        alpha = config["deg_analysis"]["alpha"],
-        lfc_threshold = config["deg_analysis"].get("lfc_threshold", 1),
-        lfc_mode = config["deg_analysis"].get("lfc_mode", "filtro"),
+        # Valores validados e normalizados no parse (common.smk, deg_params):
+        # enum fechado ou numero reformatado, nunca o texto do config.
+        alpha = DEG_P["alpha"],
+        lfc_threshold = DEG_P["lfc_threshold"],
+        lfc_mode = DEG_P["lfc_mode"],
         reference = DEG["reference"],
         contrasts = ",".join(f"{n}:{d}" for n, d in DEG["contrasts"]),
         lrt = "true" if DEG["lrt"] else "false",
-        shrink = config["deg_analysis"].get("shrink", "apeglm"),
-        min_count = config["deg_analysis"].get("min_count", 10),
-        min_reps = config["deg_analysis"].get("min_reps", 2),
+        shrink = DEG_P["shrink"],
+        min_count = DEG_P["min_count"],
+        min_reps = DEG_P["min_reps"],
         strandedness = STRANDEDNESS,
         # A rule roda com work_dir absoluto; o DEG.R antigo procurava
         # ./output/counts e nao achava nada. Todo caminho vem daqui.
@@ -333,22 +350,22 @@ rule run_deg_analysis:
         runtime = config["runtime_min"]["deg"],
     shell:
         """
-        Rscript {workflow.basedir}/DEG.R \
-            --design={input.design} \
-            --counts_dir={params.counts_dir} \
-            --gene_info={input.gene_info} \
-            --rdata={output.rdata} \
-            --outdir={params.outdir} \
-            --alpha={params.alpha} \
-            --lfc_threshold={params.lfc_threshold} \
-            --lfc_mode={params.lfc_mode} \
-            --reference={params.reference} \
-            --contrasts={params.contrasts} \
-            --lrt={params.lrt} \
-            --shrink={params.shrink} \
-            --min_count={params.min_count} \
-            --min_reps={params.min_reps} \
-            --strandedness={params.strandedness} > {log} 2>&1
+        Rscript {workflow.basedir:q}/DEG.R \
+            --design={input.design:q} \
+            --counts_dir={params.counts_dir:q} \
+            --gene_info={input.gene_info:q} \
+            --rdata={output.rdata:q} \
+            --outdir={params.outdir:q} \
+            --alpha={params.alpha:q} \
+            --lfc_threshold={params.lfc_threshold:q} \
+            --lfc_mode={params.lfc_mode:q} \
+            --reference={params.reference:q} \
+            --contrasts={params.contrasts:q} \
+            --lrt={params.lrt:q} \
+            --shrink={params.shrink:q} \
+            --min_count={params.min_count:q} \
+            --min_reps={params.min_reps:q} \
+            --strandedness={params.strandedness:q} > {log:q} 2>&1
         """
 
 
@@ -389,12 +406,17 @@ rule export_results:
         # Por que a DEG nao rodou, quando foi pedida e desligada no parse (poucas
         # replicas). Vai para results/deg/DEG_DESLIGADA.txt: a pessoa precisa
         # achar a explicacao junto do resultado, nao no log do orquestrador.
-        deg_off = DEG["motivo"] if config["deg_analysis"].get("enabled") and not DEG["on"] else "",
+        # DEG["params"] so existe com a DEG pedida (enabled ja lido como bool).
+        deg_off = DEG["motivo"] if DEG["params"] is not None and not DEG["on"] else "",
+        # O export so entrega deg/ e DEG.RData quando a DEG RODOU nesta
+        # corrida: um work_dir reaproveitado pode ter tabelas de uma corrida
+        # anterior, que sairiam como se fossem desta.
+        deg_on = "1" if DEG["on"] else "0",
     shell:
         """
-        DEG_DESLIGADA={params.deg_off:q} \
-        bash {workflow.basedir}/scripts/export_results.sh \
-            {params.work} {params.final} {params.keep_bams} > {log} 2>&1
+        DEG_DESLIGADA={params.deg_off:q} DEG_LIGADA={params.deg_on:q} \
+        bash {workflow.basedir:q}/scripts/export_results.sh \
+            {params.work:q} {params.final:q} {params.keep_bams:q} > {log:q} 2>&1
         """
 
 
