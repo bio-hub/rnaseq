@@ -114,6 +114,18 @@ if [ -f "$WORK/rdata/DEG.RData" ]; then
 else
     echo "  (DEG desligado ou ausente)"
 fi
+# Tabelas por contraste (deg/<num>_vs_<den>.deg.tsv e .reactome.tsv), o
+# manifesto contrasts.tsv e a procedencia run_info.txt.
+copiar "$WORK/deg" "$FINAL/deg" "tabelas DEG"   "*.tsv"
+copiar "$WORK/deg" "$FINAL/deg" "procedencia DEG" "run_info.txt"
+# DEG pedida e desligada no parse (poucas replicas biologicas): a explicacao
+# vai junto do resultado. A variavel vem do Snakefile (params.deg_off).
+if [ -n "${DEG_DESLIGADA:-}" ]; then
+    mkdir -p "$FINAL/deg"
+    printf 'A expressao diferencial foi pedida, mas NAO rodou nesta corrida.\n%s\n' \
+        "$DEG_DESLIGADA" > "$FINAL/deg/DEG_DESLIGADA.txt"
+    echo "  DEG desligada no parse: motivo em deg/DEG_DESLIGADA.txt"
+fi
 
 #------------------------------------------------------------------------------
 # Verificacao por CONTEUDO.
@@ -140,6 +152,15 @@ n_sj=$(find "$FINAL/counts" -name "*_SJ.out.tab" -type f 2>/dev/null | wc -l)
 n_sj_orig=$(find "$WORK/counts" -name "*_SJ.out.tab" -type f 2>/dev/null | wc -l)
 echo "  juncoes STAR:   $n_sj no destino, $n_sj_orig na origem"
 [ "$n_sj" -eq "$n_sj_orig" ] || { echo "  DIVERGE"; falhou=1; }
+
+# Uma tabela .deg.tsv e uma .reactome.tsv por linha do manifesto (menos o cabecalho).
+if [ -f "$WORK/deg/contrasts.tsv" ]; then
+    n_ct=$(( $(wc -l < "$WORK/deg/contrasts.tsv") - 1 ))
+    n_deg=$(find "$FINAL/deg" -name "*.deg.tsv" -type f 2>/dev/null | wc -l)
+    n_rea=$(find "$FINAL/deg" -name "*.reactome.tsv" -type f 2>/dev/null | wc -l)
+    echo "  DEG: $n_ct contraste(s); $n_deg tabela(s) DEG e $n_rea Reactome no destino"
+    { [ "$n_deg" -eq "$n_ct" ] && [ "$n_rea" -eq "$n_ct" ]; } || { echo "  DIVERGE"; falhou=1; }
+fi
 
 if [ "$KEEP" != "none" ]; then
     n_bam=$(find "$FINAL/mapped" -name "*_Aligned.sortedByCoord.out.bam" -type f 2>/dev/null | wc -l)

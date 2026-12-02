@@ -44,6 +44,10 @@ SAMPLES = sorted(
     for f in glob.glob(f"{SAMPLES_DIR}/*_1.fastq.gz")
 )
 
+# Decidido no parse, a partir da tabela de desenho (common.smk, deg_plan): se a
+# DEG roda, e com quais contrastes. Desenho invalido para aqui, em segundos.
+DEG = deg_plan(config, SAMPLES)
+
 SHARED_GENOME = bool(config["star"].get("shared_genome", False))
 TWOPASS = bool(config["star"].get("twopass", False))
 
@@ -227,6 +231,10 @@ rule quantify_transcripts:
         index_prefix = REFP["index_prefix"],
         counts_dir = W["counts"],
         tmp_dir = W["tmp"],
+        # none | forward | reverse, derivado de `strandedness` (common.smk). O
+        # RSEM rodava sem a opcao, ou seja, sempre "none": com kit stranded, a
+        # leitura antissenso de genes sobrepostos entrava na conta do gene errado.
+        strandedness = RSEM_STRANDEDNESS,
     shell:
         """
         # Sem --temporary-folder o RSEM cria <amostra>.temp AO LADO da saida,
@@ -239,6 +247,7 @@ rule quantify_transcripts:
             --temporary-folder {params.tmp_dir}/{wildcards.sample}.rsemtmp \
             -p {threads} \
             --paired-end \
+            --strandedness {params.strandedness} \
             --alignments \
             --no-bam-output \
             --append-names \
@@ -270,21 +279,52 @@ rule run_multiqc:
 
 
 # Run DEG analysis with R
+#
+# Saidas com nome previsivel, um par de tabelas por contraste. Os ids vem do
+# DEG["ids"], calculados no parse a partir da tabela e do config, e sao passados
+# ao DEG.R por extenso (--contrasts=num:den,...): a regra declara exatamente os
+# arquivos que o script vai escrever, sem o R recalcular a lista por conta propria.
+def _deg_outputs():
+    d = W["deg"]
+    saidas = {
+        "rdata": f"{W['rdata']}/DEG.RData",
+        "manifest": f"{d}/contrasts.tsv",
+        "design": f"{d}/design_used.tsv",
+        "norm": f"{d}/normalized_counts.tsv",
+        "info": f"{d}/run_info.txt",
+        "tabelas": [f"{d}/{c}.deg.tsv" for c in DEG["ids"]],
+        "reactome": [f"{d}/{c}.reactome.tsv" for c in DEG["ids"]],
+    }
+    if DEG["lrt"]:
+        saidas["lrt"] = f"{d}/LRT_condition.tsv"
+    return saidas
+
+
+DEG_OUT = _deg_outputs()
+
+
 rule run_deg_analysis:
     input:
         counts = expand(f"{W['counts']}/{{sample}}_ReadsPerGene.out.tab", sample=SAMPLES),
-        rsem_counts = expand(f"{W['counts']}/{{sample}}.genes.results", sample=SAMPLES),
-        design = config["deg_analysis"]["experiment_design_path"],
+        design = config["deg_analysis"].get("experiment_design_path") or [],
         gene_info = REFP["gene_info"],
     output:
-        rdata = f"{W['rdata']}/DEG.RData",
+        **DEG_OUT,
     params:
         alpha = config["deg_analysis"]["alpha"],
-        lfc_threshold = config["deg_analysis"]["lfc_threshold"],
-        # O DEG.R assumia "./output/counts" e "./output/rdata", herdados do
-        # pipeline.sh. A rule roda com work_dir absoluto, entao os caminhos
-        # precisam vir daqui -- senao o script nao acha as contagens.
+        lfc_threshold = config["deg_analysis"].get("lfc_threshold", 1),
+        lfc_mode = config["deg_analysis"].get("lfc_mode", "filtro"),
+        reference = DEG["reference"],
+        contrasts = ",".join(f"{n}:{d}" for n, d in DEG["contrasts"]),
+        lrt = "true" if DEG["lrt"] else "false",
+        shrink = config["deg_analysis"].get("shrink", "apeglm"),
+        min_count = config["deg_analysis"].get("min_count", 10),
+        min_reps = config["deg_analysis"].get("min_reps", 2),
+        strandedness = STRANDEDNESS,
+        # A rule roda com work_dir absoluto; o DEG.R antigo procurava
+        # ./output/counts e nao achava nada. Todo caminho vem daqui.
         counts_dir = W["counts"],
+        outdir = W["deg"],
     log:
         f"{W['logs']}/deg_analysis.log",
     threads: config["threads"]["deg"]
@@ -294,12 +334,21 @@ rule run_deg_analysis:
     shell:
         """
         Rscript {workflow.basedir}/DEG.R \
-            {input.design} \
-            {params.alpha} \
-            {params.lfc_threshold} \
-            {input.gene_info} \
-            {params.counts_dir} \
-            {output.rdata} > {log} 2>&1
+            --design={input.design} \
+            --counts_dir={params.counts_dir} \
+            --gene_info={input.gene_info} \
+            --rdata={output.rdata} \
+            --outdir={params.outdir} \
+            --alpha={params.alpha} \
+            --lfc_threshold={params.lfc_threshold} \
+            --lfc_mode={params.lfc_mode} \
+            --reference={params.reference} \
+            --contrasts={params.contrasts} \
+            --lrt={params.lrt} \
+            --shrink={params.shrink} \
+            --min_count={params.min_count} \
+            --min_reps={params.min_reps} \
+            --strandedness={params.strandedness} > {log} 2>&1
         """
 
 
@@ -317,8 +366,9 @@ def _entregaveis(wildcards):
         alvos += expand(
             f"{W['mapped']}/{{sample}}_Aligned.toTranscriptome.out.bam", sample=SAMPLES
         )
-    if config["deg_analysis"]["enabled"]:
-        alvos.append(f"{W['rdata']}/DEG.RData")
+    if DEG["on"]:
+        for v in DEG_OUT.values():
+            alvos += v if isinstance(v, list) else [v]
     return alvos
 
 
@@ -336,8 +386,13 @@ rule export_results:
         work = WORK,
         final = FINAL,
         keep_bams = KEEP_BAMS,
+        # Por que a DEG nao rodou, quando foi pedida e desligada no parse (poucas
+        # replicas). Vai para results/deg/DEG_DESLIGADA.txt: a pessoa precisa
+        # achar a explicacao junto do resultado, nao no log do orquestrador.
+        deg_off = DEG["motivo"] if config["deg_analysis"].get("enabled") and not DEG["on"] else "",
     shell:
         """
+        DEG_DESLIGADA={params.deg_off:q} \
         bash {workflow.basedir}/scripts/export_results.sh \
             {params.work} {params.final} {params.keep_bams} > {log} 2>&1
         """
