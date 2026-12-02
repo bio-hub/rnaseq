@@ -388,6 +388,48 @@ O apeglm so encolhe coeficientes do modelo; para um contraste sem a referencia n
 (`relevel` + `nbinomWaldTest`, mesmas dispersoes). O arquivo de desenho e dado do projeto e esta
 no `.gitignore`.
 
+**Validacao dos parametros.** `deg_analysis.lfc_mode` (`filtro`/`teste`), `shrink`
+(`apeglm`/`normal`/`none`), `alpha` [1e-6, 0,5], `lfc_threshold` [0, 10], `min_count` [0, 1e6],
+`min_reps` (inteiro, [2, 100]), `lrt` e `enabled` (booleanos: `true/false`, `1/0`, `yes/no`,
+`sim/nao`; outro texto e recusado) sao conferidos no parse, e o shell da regra recebe so o valor
+normalizado. O parse roda **fora** da imagem e nao tem como saber se o pacote do `shrink` existe:
+o `DEG.R` confere isso logo depois de ler os argumentos, antes de qualquer conta (status 2).
+`ashr` e recusado no parse porque nao esta na imagem.
+
+**Reexecucao no mesmo `work_dir`.** O `DEG.R` apaga os `*.tsv`, o `run_info.txt` e o
+`DEG_DESLIGADA.txt` do proprio `deg/` antes de escrever, e o export reconstroi `results/deg/` a
+cada corrida, entregando `deg/` e `DEG.RData` so quando a DEG rodou nesta corrida.
+
+## Mudancas de resultado em relacao a v2.1.x
+
+Uma corrida da v2.2 sobre as mesmas contagens **nao** reproduz a lista de DEGs da v2.1.x. Isso e
+esperado; os motivos, por ordem de impacto:
+
+1. **Limiar de log2FC.** Na v2.1.x o `lfc_threshold: 1` entrava no teste (`results(lfcThreshold = 1)`,
+   H0: `|LFC| <= 1`). Na v2.2 o padrao e `lfc_mode: filtro`: teste de LFC = 0 e, depois,
+   `|log2FC| >= 1`. Com o mesmo limiar 1 saem **mais** DEGs. No dado PRJNA1419288 (mutante x WT,
+   pareado): 10 DEGs em `filtro` contra 2 em `teste`. Para reproduzir a semantica antiga,
+   `lfc_mode: teste`.
+2. **Fita.** A v2.1.x contava sempre a coluna 2 do `ReadsPerGene` (sem fita) e o RSEM rodava com
+   `--strandedness none`. Com `strandedness: reverse` (kit dUTP) mudam as contagens de genes com
+   antissenso sobreposto e o numero de genes que passam o filtro (18 707 -> 18 180 no mesmo dado).
+   O padrao `unstranded` mantem o comportamento antigo.
+3. **Modelo.** `individual` e `batch` entram como bloqueio; replicas tecnicas sao somadas.
+4. **Reactome.** O fundo passou a ser os genes testados (`universe`), e nao o genoma inteiro: menos
+   vias "enriquecidas" por serem so expressas no tecido.
+5. **Shrinkage.** Coluna nova `log2FoldChange_shrunk` (apeglm). O teste e o filtro continuam usando
+   `log2FoldChange` (MLE); a coluna encolhida e para ordenar e para grafico.
+
+**`DEG.RData`.** Antes era um `save.image()` (todo o ambiente); agora tem objetos de nome fixo:
+`dds`, `dds_lrt`, `results_list`, `lrt_table`, `manifest`, `contrasts`, `design_units`, `opt` e,
+com um contraste so, `dds_degs` e `dds_reactome`. Em `dds_degs`: `gene_id` (Entrez) virou
+`entrez_id`; `synonyms` saiu; entraram `log2FoldChange_shrunk`, `significant` e `direction`; os 17
+simbolos repetidos do `gene_info` nao duplicam mais a linha do gene (ficam sem Entrez).
+**Sairam** `raw_counts`, `dds_counts`, `dds_results`, `dds_signif`, `reactome_total`, `exp_design`
+e `gene_info`, alem dos auxiliares que o `save.image()` arrastava (um data.frame por amostra,
+`args`, `keep`, `sample_names`...): as contagens brutas estao em `counts(dds)` e as normalizadas em
+`deg/normalized_counts.tsv`. As tabelas em `deg/` sao o entregavel; o `.RData` e para reanalise.
+
 ## Scripts auxiliares (`misc/`)
 
 ```bash
