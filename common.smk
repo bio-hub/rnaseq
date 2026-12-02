@@ -360,9 +360,9 @@ def _ler_desenho(path):
 def _contrastes(spec, niveis, ref):
     """Lista de (numerador, denominador). `niveis` ja com a referencia primeiro."""
     if spec in (None, "", "vs_reference"):
-        return [(n, ref) for n in niveis if n != ref]
+        return _ids_unicos([(n, ref) for n in niveis if n != ref])
     if spec == "all_pairs":
-        return [(b, a) for a, b in itertools.combinations(niveis, 2)]
+        return _ids_unicos([(b, a) for a, b in itertools.combinations(niveis, 2)])
     if isinstance(spec, str):
         # mesma sintaxe do DEG.R: "num:den,num:den"
         spec = [p.split(":") for p in spec.split(",")]
@@ -386,6 +386,29 @@ def _contrastes(spec, niveis, ref):
         pares.append((num, den))
     if not pares:
         raise _deg_erro("lista de contrastes vazia.")
+    return _ids_unicos(pares)
+
+
+def _ids_unicos(pares):
+    """Recusa pares distintos que dao o mesmo id <num>_vs_<den>.
+
+    O id e o nome dos arquivos de saida. Proibir "_vs_" DENTRO do nome da
+    condicao nao basta: "_vs_" se sobrepoe a si mesmo ("_vs_vs_"), entao com
+    as condicoes a_vs, b, a e vs_b os contrastes a_vs:b e a:vs_b dao os dois
+    "a_vs_vs_b" -- um arquivo onde se esperavam dois, saidas declaradas
+    colidindo. Vale para os tres modos (vs_reference e all_pairs tambem
+    montam ids a partir dos niveis).
+    """
+    vistos = {}
+    for n, d in pares:
+        i = f"{n}_vs_{d}"
+        if i in vistos:
+            a, b = vistos[i]
+            raise _deg_erro(
+                f"os contrastes {a}:{b} e {n}:{d} gerariam o mesmo nome de arquivo ({i}). "
+                "Renomeie uma das condicoes (evite comecar com 'vs_' ou terminar com '_vs')."
+            )
+        vistos[i] = (n, d)
     return pares
 
 

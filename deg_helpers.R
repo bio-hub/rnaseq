@@ -375,6 +375,17 @@ build_contrasts = function(spec, levels, reference) {
     }
   }
   pares$id = paste0(pares$numerator, "_vs_", pares$denominator)
+  # O id e nome de arquivo. Proibir "_vs_" dentro do nivel nao basta, porque
+  # "_vs_" se sobrepoe a si mesmo: a_vs:b e a:vs_b dao os dois "a_vs_vs_b".
+  # Vale para os tres modos; o common.smk faz a mesma checagem no parse.
+  dup = which(duplicated(pares$id))
+  if (length(dup)) {
+    i = dup[1]; j = match(pares$id[i], pares$id)
+    recusar("os contrastes ", pares$numerator[j], ":", pares$denominator[j], " e ",
+            pares$numerator[i], ":", pares$denominator[i],
+            " gerariam o mesmo nome de arquivo (", pares$id[i], "). ",
+            "Renomeie uma das condicoes (evite comecar com 'vs_' ou terminar com '_vs').")
+  }
   pares[, c("id", "numerator", "denominator")]
 }
 
