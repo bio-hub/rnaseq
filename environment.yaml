@@ -3,26 +3,34 @@ channels:
   - conda-forge
   - bioconda
   - nodefaults
+# Versoes de topo pinadas pelo lock da imagem rnaseq-env-31b0ae52e2d7 (15/11), a
+# imagem que rodou todas as corridas ate aqui. Sem o pin, acrescentar um pacote
+# (apeglm, 02/12) faria o solver escolher versoes novas de TUDO -- DESeq2, STAR,
+# RSEM -- e a imagem nova deixaria de reproduzir as contagens antigas. A
+# descricao exata do que foi resolvido continua sendo o .lock.txt ao lado do .sif.
 dependencies:
-  - python=3.11
-  - snakemake=9.*
-  - snakemake-executor-plugin-slurm=2.*
-  # R + Bioconductor (DEG.R, ETL_gene_info.R)
-  - r-base=4.4.*
-  - r-tidyverse
-  - r-data.table
-  - bioconductor-deseq2
-  - bioconductor-org.hs.eg.db
-  - bioconductor-reactomepa
+  - python=3.11.18
+  - snakemake=9.27.1
+  - snakemake-executor-plugin-slurm=2.8.0
+  # R + Bioconductor 3.20 (DEG.R, deg_helpers.R, ETL_gene_info.R)
+  - r-base=4.4.3
+  - r-tidyverse=2.0.0
+  - r-data.table=1.18.6.1
+  - bioconductor-deseq2=1.46.0
+  # shrinkage do log2FoldChange no DEG.R (lfcShrink type="apeglm"); 1.28 e a
+  # versao do Bioconductor 3.20, o mesmo do DESeq2 1.46
+  - bioconductor-apeglm=1.28.0
+  - bioconductor-org.hs.eg.db=3.20.0
+  - bioconductor-reactomepa=1.50.0
   # pipeline
-  - fastp
+  - fastp=1.4.0
   - star=2.7.11b
   - rsem=1.3.3
-  - samtools
-  - multiqc
+  - samtools=1.24
+  - multiqc=1.35
   # misc/ e rules de download
-  - sra-tools=3.*
-  - pigz
-  - wget
+  - sra-tools=3.4.1
+  - pigz=2.8
+  - wget=1.25.0
   # snakemake --dag
-  - graphviz
+  - graphviz=14.1.2
