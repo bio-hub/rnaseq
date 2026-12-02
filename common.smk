@@ -1,7 +1,10 @@
 # Caminhos de referencia compartilhados entre Snakefile e reference.smk.
 # Toda a arvore de referencia e derivada de config["reference"], nunca hardcoded.
 
+import csv
+import itertools
 import os
+import re
 import sys
 
 from snakemake.exceptions import WorkflowError
@@ -172,6 +175,8 @@ W = {
     "counts": f"{WORK}/counts",
     "logs":   f"{WORK}/logs",
     "rdata":  f"{WORK}/rdata",
+    # tabelas da DEG, uma por contraste (deg_helpers.R / DEG.R)
+    "deg":    f"{WORK}/deg",
 }
 
 # O sjdbOverhang entra no nome do indice e da sentinela para que indices com
@@ -188,3 +193,249 @@ REFP = {
     "done":           f"{REF}/.done_sjdb{OVH}",
     "logdir":         f"{REF}/logs",
 }
+
+
+#------------------------------------------------------------------------------
+# Fita da biblioteca. Uma chave so para as duas ferramentas que dependem dela:
+# o RSEM (--strandedness) e o DEG.R (coluna do ReadsPerGene.out.tab).
+#------------------------------------------------------------------------------
+STRANDEDNESS = str(config.get("strandedness", "unstranded")).lower()
+_RSEM_STRAND = {"unstranded": "none", "forward": "forward", "reverse": "reverse"}
+if STRANDEDNESS not in _RSEM_STRAND:
+    raise WorkflowError(
+        f"strandedness={STRANDEDNESS!r} invalido: use unstranded, forward ou reverse."
+    )
+RSEM_STRANDEDNESS = _RSEM_STRAND[STRANDEDNESS]
+
+
+#------------------------------------------------------------------------------
+# Desenho experimental da DEG, decidido no PARSE.
+#
+# Tudo o que da para saber pela tabela e decidido aqui, antes de qualquer
+# alinhamento. O DEG.R repete as mesmas checagens (ultima barreira), mas quando
+# ele recusa ja se passaram horas de STAR e RSEM.
+#
+# Duas saidas possiveis para um desenho ruim:
+#   - poucas replicas BIOLOGICAS (< deg_analysis.min_reps): a DEG e DESLIGADA,
+#     com aviso no log, e a quantificacao roda e e entregue. O desenho e valido,
+#     so nao sustenta o teste.
+#   - qualquer outro erro (coluna desconhecida, condicao invalida, amostra sem
+#     FASTQ, individuo confundido com condicao): WorkflowError. O desenho esta
+#     errado, e a pessoa quer saber em segundos, nao depois do alinhamento.
+#
+# Os ids dos contrastes sao calculados AQUI e passados explicitamente ao DEG.R:
+# uma fonte so para os nomes de arquivo que a regra declara como saida.
+#------------------------------------------------------------------------------
+_DEG_COLS_OBRIG = ("sample", "condition")
+_DEG_COLS_OPC = ("individual", "biosample")
+# Mesmas regex do deg_helpers.R. \Z e nao $: em Python $ casa antes de um \n final.
+_RE_NIVEL = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,39}\Z")
+_RE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\Z")
+
+
+def _deg_erro(msg):
+    return WorkflowError("[deg] desenho experimental invalido: " + msg)
+
+
+def _ler_desenho(path):
+    if not os.path.isfile(path):
+        raise _deg_erro(f"tabela nao encontrada: {path}")
+    with open(path, newline="") as fh:
+        linhas = list(csv.reader(fh))
+    linhas = [[c.strip() for c in l] for l in linhas if any(c.strip() for c in l)]
+    if len(linhas) < 2:
+        raise _deg_erro("a tabela esta vazia.")
+    cab = linhas[0]
+    faltam = [c for c in _DEG_COLS_OBRIG if c not in cab]
+    if faltam:
+        raise _deg_erro(f"faltam as colunas {', '.join(faltam)}.")
+    # Coluna desconhecida e recusada: "paciente" no lugar de "individual" faria
+    # uma analise pareada sair nao-pareada, com resultado plausivel e errado.
+    extras = [c for c in cab if c not in _DEG_COLS_OBRIG + _DEG_COLS_OPC]
+    if extras:
+        raise _deg_erro(
+            f"coluna(s) desconhecida(s): {', '.join(extras)}. Aceitas: "
+            + ", ".join(_DEG_COLS_OBRIG + _DEG_COLS_OPC) + "."
+        )
+    if len(set(cab)) != len(cab):
+        raise _deg_erro("coluna repetida no cabecalho.")
+    regs = []
+    for n, l in enumerate(linhas[1:], start=2):
+        if len(l) != len(cab):
+            raise _deg_erro(f"linha {n} com {len(l)} campos; o cabecalho tem {len(cab)}.")
+        r = dict(zip(cab, l))
+        for c, v in r.items():
+            if v == "":
+                raise _deg_erro(f"coluna '{c}' vazia na linha {n}.")
+            if c == "condition":
+                if not _RE_NIVEL.match(v) or "_vs_" in v:
+                    raise _deg_erro(
+                        f"condicao invalida {v!r}: comece com letra e use so letras, "
+                        "numeros e sublinhado (sem '_vs_'), ate 40 caracteres."
+                    )
+            elif not _RE_ID.match(v):
+                raise _deg_erro(f"valor invalido em '{c}': {v!r}.")
+        r.setdefault("biosample", r["sample"])
+        regs.append(r)
+    return regs
+
+
+def _contrastes(spec, niveis, ref):
+    """Lista de (numerador, denominador). `niveis` ja com a referencia primeiro."""
+    if spec in (None, "", "vs_reference"):
+        return [(n, ref) for n in niveis if n != ref]
+    if spec == "all_pairs":
+        return [(b, a) for a, b in itertools.combinations(niveis, 2)]
+    if isinstance(spec, str):
+        # mesma sintaxe do DEG.R: "num:den,num:den"
+        spec = [p.split(":") for p in spec.split(",")]
+    pares = []
+    for p in spec:
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            raise _deg_erro(
+                f"contraste mal formado: {p!r}. Use [numerador, denominador]."
+            )
+        num, den = (str(x).strip() for x in p)
+        for x in (num, den):
+            if x not in niveis:
+                raise _deg_erro(
+                    f"contraste usa a condicao {x!r}, que nao esta na tabela "
+                    f"({', '.join(niveis)})."
+                )
+        if num == den:
+            raise _deg_erro(f"contraste de {num!r} com ela mesma.")
+        if any({num, den} == {a, b} for a, b in pares):
+            raise _deg_erro(f"contraste repetido: {num}:{den} (A:B e B:A sao o mesmo teste).")
+        pares.append((num, den))
+    if not pares:
+        raise _deg_erro("lista de contrastes vazia.")
+    return pares
+
+
+def _conexo(arestas):
+    """O grafo bipartido individuo<->condicao e conexo?
+
+    Para ~ individual + condition, a matriz de desenho tem posto completo se e
+    so se este grafo e conexo: cada componente desconexo acrescenta uma
+    combinacao linear nao identificavel. Evita depender de numpy no parse.
+    """
+    pai = {}
+
+    def raiz(x):
+        pai.setdefault(x, x)
+        while pai[x] != x:
+            pai[x] = pai[pai[x]]
+            x = pai[x]
+        return x
+
+    for a, b in arestas:
+        pai[raiz(("i", a))] = raiz(("c", b))
+    return len({raiz(x) for x in list(pai)}) == 1
+
+
+def deg_plan(cfg, samples):
+    """Decide, no parse, se a DEG roda e com quais contrastes.
+
+    Devolve dict: on (bool), motivo (str), contrasts [(num, den)], ids [str],
+    lrt (bool), pareado (bool), reference (str).
+    """
+    deg = cfg.get("deg_analysis") or {}
+    if not deg.get("enabled", False):
+        return {"on": False, "motivo": "deg_analysis.enabled = false", "contrasts": [],
+                "ids": [], "lrt": False, "pareado": False, "reference": ""}
+
+    regs = _ler_desenho(deg.get("experiment_design_path") or "")
+    amostras = [r["sample"] for r in regs]
+    dup = sorted({a for a in amostras if amostras.count(a) > 1})
+    if dup:
+        raise _deg_erro(f"amostra repetida: {', '.join(dup)}.")
+    sem_fastq = sorted(set(amostras) - set(samples))
+    sem_linha = sorted(set(samples) - set(amostras))
+    if sem_fastq or sem_linha:
+        raise _deg_erro(
+            "tabela e FASTQ nao descrevem as mesmas amostras.\n"
+            f"  na tabela, sem FASTQ : {', '.join(sem_fastq) or '-'}\n"
+            f"  com FASTQ, sem linha : {', '.join(sem_linha) or '-'}"
+        )
+
+    pareado = "individual" in regs[0]
+    # Replicas tecnicas: linhas com o mesmo biosample viram UMA amostra biologica.
+    bio = {}
+    for r in regs:
+        chave = (r["condition"], r.get("individual"))
+        if bio.setdefault(r["biosample"], chave) != chave:
+            raise _deg_erro(
+                f"replicas tecnicas de {r['biosample']!r} com condicao ou individuo diferentes."
+            )
+    n_bio = {}
+    for cond, _ in bio.values():
+        n_bio[cond] = n_bio.get(cond, 0) + 1
+    # sorted() do Python ordena por codigo de caractere, como o
+    # sort(method = "radix") do deg_helpers.R. NAO trocar por ordenacao de locale.
+    niveis = sorted(n_bio)
+    if len(niveis) < 2:
+        raise _deg_erro(f"uma unica condicao ({niveis[0]}); nao ha o que comparar.")
+    if len({n.lower() for n in niveis}) != len(niveis):
+        raise _deg_erro("condicoes que so diferem em maiusculas/minusculas.")
+
+    ref = str(deg.get("reference") or "").strip()
+    if not ref:
+        if set(niveis) == {"case", "control"}:
+            ref = "control"  # desenho legado: a referencia que o DEG.R antigo fixava
+        else:
+            raise _deg_erro(
+                "informe deg_analysis.reference (condicao de referencia). "
+                f"Condicoes na tabela: {', '.join(niveis)}."
+            )
+    if ref not in niveis:
+        raise _deg_erro(f"a referencia {ref!r} nao esta na tabela ({', '.join(niveis)}).")
+    niveis = [ref] + [n for n in niveis if n != ref]
+    pares = _contrastes(deg.get("contrasts", "vs_reference"), niveis, ref)
+
+    if pareado:
+        arestas = {(ind, cond) for cond, ind in bio.values()}
+        if not any(len({c for i2, c in arestas if i2 == i}) > 1 for i, _ in arestas):
+            raise _deg_erro(
+                "nenhum individuo aparece em mais de uma condicao: 'individual' esta "
+                "confundido com 'condition'. Se as amostras nao sao pareadas, remova a coluna."
+            )
+        if not _conexo(arestas):
+            raise _deg_erro(
+                "o desenho pareado nao e estimavel: ha grupos de individuos e condicoes "
+                "sem nenhuma ligacao entre si."
+            )
+        n_coef = len({i for _, i in bio.values()}) + len(niveis) - 1
+    else:
+        n_coef = len(niveis)
+
+    min_reps = int(deg.get("min_reps", 2))
+    poucos = {c: n for c, n in n_bio.items() if n < min_reps}
+    if poucos:
+        motivo = (
+            f"condicao(oes) com menos de {min_reps} replicas BIOLOGICAS: "
+            + ", ".join(f"{c} ({n})" for c, n in sorted(poucos.items()))
+            + ". Replicas tecnicas (mesmo 'biosample') contam como uma so."
+        )
+        sys.stderr.write(
+            "[deg] AVISO: expressao diferencial DESLIGADA nesta corrida.\n"
+            f"[deg] {motivo}\n"
+            "[deg] A quantificacao (STAR/RSEM) roda e e entregue normalmente.\n"
+        )
+        return {"on": False, "motivo": motivo, "contrasts": [], "ids": [],
+                "lrt": False, "pareado": pareado, "reference": ref}
+
+    if len(bio) - n_coef < 1:
+        raise _deg_erro(
+            f"sem graus de liberdade para estimar a variabilidade ({len(bio)} amostras "
+            f"biologicas para {n_coef} coeficientes)."
+        )
+
+    lrt = bool(deg.get("lrt", False)) and len(niveis) >= 3
+    ids = [f"{n}_vs_{d}" for n, d in pares]
+    sys.stderr.write(
+        f"[deg] {len(regs)} unidades, {len(bio)} amostras biologicas, condicoes "
+        f"{', '.join(niveis)} (referencia {ref}), pareado={pareado}; "
+        f"contrastes: {', '.join(ids)}\n"
+    )
+    return {"on": True, "motivo": "", "contrasts": pares, "ids": ids, "lrt": lrt,
+            "pareado": pareado, "reference": ref}

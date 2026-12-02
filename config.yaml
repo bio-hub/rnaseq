@@ -142,9 +142,46 @@ runtime_min:      # usado apenas pelo executor slurm
   fix_rg: 120
   deg: 120
 
+# Fita da biblioteca. Vale para o RSEM (--strandedness none|forward|reverse) e
+# para a coluna do ReadsPerGene.out.tab que o DEG.R le:
+#   unstranded -> coluna 2   forward -> coluna 3   reverse -> coluna 4
+# Illumina Stranded mRNA / TruSeq Stranded (dUTP) sao "reverse". O DEG.R compara
+# as colunas 3 e 4 e AVISA no log quando a escolha parece nao bater com os dados.
+# Default unstranded = comportamento de antes desta chave existir.
+strandedness: "unstranded"
+
 deg_analysis:
   enabled: true
-  # Dado do PROJETO (nao e referencia compartilhada), relativo ao workdir
+  # Dado do PROJETO (nao e referencia compartilhada), relativo ao workdir.
+  # Colunas: sample, condition [, individual] [, biosample] -- ver README.
   experiment_design_path: "metadata/exp_design.csv"
+
+  # Condicao de referencia (denominador do log2FoldChange). Obrigatoria, exceto
+  # no desenho legado case/control, em que vale "control".
+  reference: ""
+  # vs_reference: cada condicao contra a referencia (k-1 contrastes)
+  # all_pairs:    todos os pares (k(k-1)/2 contrastes, cada um com BH proprio)
+  # lista:        [[tratA, controle], [tratB, tratA]]  -- numerador, denominador
+  contrasts: "vs_reference"
+
   alpha: 0.05
+  # Limiar de |log2FoldChange|. O que ele significa depende de lfc_mode:
+  #   filtro: padj < alpha (teste de LFC = 0) E |log2FC| >= limiar. E o criterio
+  #           usual dos artigos ("padj < 0,05 e |log2FC| >= 1").
+  #   teste:  o limiar entra no teste (results(lfcThreshold=), H0: |LFC| <= limiar).
+  #           O padj vira o FDR de "o efeito passa do limiar". Bem mais conservador
+  #           com poucas replicas; era o que o DEG.R antigo fazia.
   lfc_threshold: 1
+  lfc_mode: "filtro"
+
+  # Teste omnibus entre todas as condicoes (so com 3+). Sem direcao: triagem.
+  lrt: false
+  # Encolhimento do log2FC (coluna log2FoldChange_shrunk; o teste nao muda):
+  # apeglm | normal | ashr | none. ashr nao esta no ambiente.
+  shrink: "apeglm"
+  # Gene entra no teste se tiver >= min_count leituras em pelo menos tantas
+  # amostras biologicas quanto o menor grupo.
+  min_count: 10
+  # Minimo de replicas BIOLOGICAS por condicao (replicas tecnicas somadas contam
+  # uma). Abaixo disso a DEG e DESLIGADA no parse, com aviso, e o resto roda.
+  min_reps: 2
