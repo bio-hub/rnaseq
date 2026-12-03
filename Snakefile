@@ -28,6 +28,27 @@ IMAGEM = resolver_imagem(config)
 if IMAGEM:
     container: IMAGEM
 
+# Guarda no inicio de todo `shell:`: o job para em segundos, com status 97, se
+# nao estiver dentro da imagem declarada (sem --sdm apptainer a diretiva acima
+# e ignorada em silencio). Fica em cada regra, e nao como dependencia de
+# arquivo, por dois motivos medidos em 03/12/2026:
+#   - com --keep-going (o portal usa), uma checagem que falha nao impede as
+#     outras regras de rodar horas fora da imagem;
+#   - uma regra de checagem como ENTRADA do trim_reads faz o Snakemake refazer
+#     trim, STAR e RSEM ("Input files updated by another job") ao retomar uma
+#     corrida sem ambiente.txt, mesmo com ancient() e --rerun-triggers mtime.
+# `-ef` compara dispositivo e inode: vale para symlink e caminho equivalente.
+# IMAGEM ja passou pela gramatica de resolver_imagem (sem chave nem aspas);
+# as chaves dobradas sao para o format do Snakemake.
+if IMAGEM:
+    GUARDA = (
+        '[ "${{APPTAINER_CONTAINER:-${{SINGULARITY_CONTAINER:-}}}}" -ef ' + IMAGEM + ' ] || '
+        '{{ echo "rnaseq: regra fora da imagem ' + IMAGEM + ' (falta --sdm apptainer?)" >&2; '
+        'exit 97; }}\n'
+    )
+else:
+    GUARDA = ""
+
 # A referencia e um insumo externo e somente-leitura. Falhar no parse, com
 # mensagem clara, e melhor do que comecar a rodar e quebrar na metade.
 # A sentinela carrega o sjdbOverhang, entao isso tambem detecta divergencia
@@ -82,9 +103,13 @@ rule all:
 
 # Prova, gravada pelo proprio workflow, de onde as ferramentas vieram.
 #
-# Roda antes de tudo (o trim_reads depende dela) e para a corrida em minutos se
-# a regra nao estiver na imagem, ou se faltar um pacote R que a DEG vai usar.
-# Ate a v2.2.2 a mesma falha so aparecia no DEG, horas depois do STAR e do RSEM.
+# Falha se a regra nao estiver na imagem declarada, se uma ferramenta estiver
+# fora de /opt/env/ ou se faltar um pacote R que a DEG vai usar. Ate a v2.2.2 a
+# falta do apeglm so aparecia no DEG, horas depois do STAR e do RSEM.
+#
+# Quem depende dela: o run_deg_analysis e o export, e mais ninguem (ver GUARDA,
+# no topo, para o porque de o trim nao depender). A priority so a poe na frente
+# da fila; nao e dependencia e nao dispara reexecucao.
 # Os pacotes vem de lista fechada, decidida aqui a partir do plano da DEG.
 AMBIENTE = f"{W['logs']}/ambiente.txt"
 _PACOTES_R = []
@@ -101,6 +126,7 @@ rule check_environment:
     log:
         f"{W['logs']}/ambiente.log",
     threads: 1
+    priority: 100
     resources:
         mem_mb = 4000,
         runtime = 15,
@@ -120,10 +146,6 @@ rule trim_reads:
     input:
         r1 = f"{SAMPLES_DIR}/{{sample}}_1.fastq.gz",
         r2 = f"{SAMPLES_DIR}/{{sample}}_2.fastq.gz",
-        # ancient(): a checagem precisa EXISTIR antes do trim, mas o mtime dela nao
-        # pode refazer o trim. Sem isto, retomar com --rerun-triggers mtime uma
-        # corrida que ainda nao tinha ambiente.txt refaria trim, STAR e RSEM.
-        ambiente = ancient(AMBIENTE),
     output:
         r1 = f"{W['clean']}/{{sample}}_clean_1.fastq.gz",
         r2 = f"{W['clean']}/{{sample}}_clean_2.fastq.gz",
@@ -136,7 +158,7 @@ rule trim_reads:
         mem_mb = config["mem_mb"]["trim"],
         runtime = config["runtime_min"]["trim"],
     shell:
-        """
+        GUARDA + """
         fastp --thread {threads} \
             -i {input.r1} \
             -I {input.r2} \
@@ -189,7 +211,7 @@ rule map_reads:
         # --outSAMattrRGline usa campos separados por ESPACO: o STAR os une com
         # tabs. Escrever "\\t" aqui produzia o literal 't' (o bash converte \t
         # fora de aspas), gerando um @RG com um unico campo ID: e sem SM:/PL:.
-        """
+        GUARDA + """
         ulimit -n 16384
 
         # O STAR cria _STARtmp AO LADO do outFileNamePrefix quando nao se passa
@@ -250,7 +272,7 @@ rule fix_read_group:
         mem_mb = config["mem_mb"].get("fix_rg", 8000),
         runtime = config["runtime_min"].get("fix_rg", 120),
     shell:
-        """
+        GUARDA + """
         set -euo pipefail
         exec 2> {log}
 
@@ -296,7 +318,7 @@ rule quantify_transcripts:
         # leitura antissenso de genes sobrepostos entrava na conta do gene errado.
         strandedness = RSEM_STRANDEDNESS,
     shell:
-        """
+        GUARDA + """
         # Sem --temporary-folder o RSEM cria <amostra>.temp AO LADO da saida,
         # isto e, em counts/ -- compartilhado. Medido: 32 GB e 29 GB para duas
         # amostras de ~76M reads, contra entregaveis de menos de 1 MB.
@@ -335,7 +357,7 @@ rule run_multiqc:
         mem_mb = 4000,
         runtime = 60,
     shell:
-        "multiqc {params.logs_dir} -o {params.logs_dir} -f 2> {log}"
+        GUARDA + "multiqc {params.logs_dir} -o {params.logs_dir} -f 2> {log}"
 
 
 # Run DEG analysis with R
@@ -372,6 +394,9 @@ rule run_deg_analysis:
         counts = expand(f"{W['counts']}/{{sample}}_ReadsPerGene.out.tab", sample=SAMPLES),
         design = config["deg_analysis"].get("experiment_design_path") or [],
         gene_info = REFP["gene_info"],
+        # O DEG so comeca com a checagem aprovada: imagem sem o pacote do shrink
+        # para aqui, e nao depois de carregar as contagens.
+        ambiente = AMBIENTE,
     output:
         **DEG_OUT,
     params:
@@ -398,7 +423,7 @@ rule run_deg_analysis:
         mem_mb = config["mem_mb"]["deg"],
         runtime = config["runtime_min"]["deg"],
     shell:
-        """
+        GUARDA + """
         Rscript {workflow.basedir:q}/DEG.R \
             --design={input.design:q} \
             --counts_dir={params.counts_dir:q} \
@@ -463,7 +488,7 @@ rule export_results:
         # anterior, que sairiam como se fossem desta.
         deg_on = "1" if DEG["on"] else "0",
     shell:
-        """
+        GUARDA + """
         DEG_DESLIGADA={params.deg_off:q} DEG_LIGADA={params.deg_on:q} \
         bash {workflow.basedir:q}/scripts/export_results.sh \
             {params.work:q} {params.final:q} {params.keep_bams:q} > {log:q} 2>&1
