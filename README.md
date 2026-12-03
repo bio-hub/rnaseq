@@ -89,20 +89,108 @@ apontado por `SNAKEMAKE_CONFIG`). `SNAKEMAKE_CORES` (20) e `SNAKEMAKE_MEM_MB` (6
 
 ## Passo 2 - rodar a analise
 
+Desde a v2.2.3 toda regra roda **dentro da imagem apptainer** (ver a secao seguinte). O
+`conda activate` so serve para ter o Snakemake e o executor SLURM no host.
+
 Local (padrao):
 
 ```bash
 conda activate biohub_rnaseq
-snakemake --workflow-profile profiles/local
+snakemake --workflow-profile profiles/local \
+    --sdm apptainer \
+    --config container_image=/mnt/reference/sif/rnaseq-env-ea3fc1187ef0.sif \
+    --apptainer-args "--bind /mnt/reference:/mnt/reference:ro --bind /mnt/scratch-shared --bind $PWD"
 ```
 
-SLURM:
+SLURM: o mesmo, com `--workflow-profile profiles/slurm`.
 
-```bash
-snakemake --workflow-profile profiles/slurm
+Sempre faca antes um dry-run (`-n`).
+
+### Imagem de execucao (`container_image`)
+
+O `Snakefile` declara `container: config["container_image"]` para todas as regras. Sem a
+chave, o parse **para** com `container_image ausente`. O valor precisa ser caminho absoluto
+terminado em `.sif`, so com `[A-Za-z0-9._+-]` e `/`, sem segmento comecando por ponto: ele vai
+sem aspas para a linha de comando do apptainer.
+
+**`--container-image` na linha de comando nao serve para isto.** No Snakemake 9 ela e opcao de
+execucao remota (a imagem onde o proprio Snakemake roda, para Kubernetes); o conteiner de uma
+regra so vem da diretiva no Snakefile. Ate a v2.2.2 o portal passava `--sdm apptainer
+--container-image <sif>`, e **nenhuma regra rodava na imagem**: STAR, RSEM, fastp, samtools e R
+vinham do conda do host (`/mnt/shared/conda/envs/biohub_rnaseq`). Descoberto na corrida b1b6ddc9
+(02/12/2026), que parou no DEG porque o `apeglm` esta na imagem e nao no conda do host. As
+contagens dessas corridas continuam validas: STAR 2.7.11b, RSEM 1.3.3, fastp 1.4.0 e samtools
+1.24 do host tem a mesma versao **e o mesmo build** do lock da imagem `ea3fc1187ef0`.
+
+O que a imagem exige do lancamento:
+
+- `--sdm apptainer`. Sem ele a diretiva e ignorada e a regra rodaria no host. Todo `shell:`
+  comeca com uma guarda que compara `$APPTAINER_CONTAINER` com a imagem declarada (`-ef`) e sai
+  com **status 97** se nao for ela: o primeiro job de cada regra para em segundos, mesmo com
+  `--keep-going` (medido: 5 jobs, 6,8 s, nada escrito em `clean/`).
+- Bind do diretorio do workflow. As regras chamam `DEG.R` e `scripts/*.sh` por
+  `{workflow.basedir}`, que dentro da imagem so existe se for montado. O portal monta
+  `/mnt/shared/workflows` somente-leitura. Sem o bind, o `check_environment` ja falha com
+  `scripts/check_environment.sh: No such file or directory`.
+- Bind de tudo que a corrida le ou escreve: referencia, entrada, `work_dir`, `final_dir`.
+  O Snakemake ainda passa `--home <diretorio de trabalho>` ao apptainer, entao o home real
+  do usuario **nao** aparece dentro da imagem.
+
+Nao ha regra `run:` (Python) neste Snakefile. O que roda fora da imagem, no host do
+orquestrador, sao os handlers: `onstart`/`onsuccess`/`onerror` (carga e descarga do genoma
+compartilhado do STAR, que usa o STAR do PATH do host, e o `cleanup_scratch.sh`, que so usa
+coreutils) e o parse inteiro (`common.smk`).
+
+**Modo de desenvolvimento.** `--config executar_sem_imagem=true` roda sem imagem, com o que
+estiver no PATH. Serve so para depurar fora do portal: o `ambiente.txt` sai com
+`resultado=SEM_IMAGEM`, que o portal recusa. `container_image` e `executar_sem_imagem=true`
+juntos sao recusados no parse.
+
+**Prova por conteudo: `results/ambiente.txt`.** A regra `check_environment` (prioridade
+maxima na fila) grava de onde vieram as ferramentas e **falha** se a regra nao estiver na
+imagem declarada, se STAR, RSEM, fastp, samtools, Rscript ou `R.home()` estiverem fora de
+`/opt/env/`, ou se faltar um pacote R que a DEG pedida vai usar (DESeq2, dplyr, readr, tibble,
+ReactomePA, org.Hs.eg.db e o do `shrink`). O `run_deg_analysis` depende dela: com uma imagem
+sem o `apeglm` (a antiga `rnaseq-env-31b0ae52e2d7.sif`), a checagem falha e o DEG nem comeca.
+O export copia o arquivo para a raiz do `final_dir` e falha sem ele. O `trim_reads` **nao**
+depende dela, de proposito: ver o paragrafo de retomada abaixo. Formato (`formato=1`, uma linha
+`chave=valor` por item, nesta ordem):
+
+```
+formato=1
+workflow=rnaseq
+modo=imagem
+imagem_declarada=/mnt/reference/sif/rnaseq-env-ea3fc1187ef0.sif
+imagem_em_uso=/mnt/reference/sif/rnaseq-env-ea3fc1187ef0.sif
+STAR=/opt/env/bin/STAR
+rsem-calculate-expression=/opt/env/bin/rsem-calculate-expression
+fastp=/opt/env/bin/fastp
+samtools=/opt/env/bin/samtools
+Rscript=/opt/env/bin/Rscript
+R.home=/opt/env/lib/R
+r_pacote.DESeq2=1.46.0          <- zero ou mais linhas r_pacote.*; nenhuma com a DEG desligada
+...
+no=<nome do no>
+data=<ISO 8601>
+resultado=OK                    <- sempre a ultima linha; SEM_IMAGEM no modo de desenvolvimento
 ```
 
-Sempre faca antes um dry-run: `snakemake --workflow-profile profiles/local -n`.
+**Retomar uma corrida da v2.2.2 (ou anterior) na v2.2.3 refaz tudo**, salvo com
+`--rerun-triggers mtime`. Acrescentar `container:` muda a definicao de ambiente de todas as
+regras, e o gatilho `software-env` marca "Software environment definition has changed since
+last execution" em cada uma; a guarda muda o codigo do `shell:` (gatilho `code`). Medido em
+03/12/2026 sobre uma corrida da v2.2.2 que parou no DEG (4 amostras):
+
+| Retomada na v2.2.3 | Jobs |
+|---|---|
+| gatilhos padrao | 17: tudo, de `trim_reads` ao export |
+| `--rerun-triggers mtime` | 4: `check_environment`, `run_deg_analysis`, `export_results`, `all` (58 s) |
+
+As contagens de STAR e RSEM feitas no host pela v2.2.2 e as feitas na imagem pela v2.2.3 sairam
+**identicas byte a byte**, e a tabela de DEG tambem: as ferramentas tem a mesma versao e o mesmo
+build nos dois lados. Por isso reaproveitar e seguro. Nao funciona pendurar a checagem como
+entrada do `trim_reads`: quando ela roda, o Snakemake refaz todos os consumidores ("Input files
+updated by another job"), com `ancient()` e com `mtime` (medido). Confira com `-n` antes.
 
 ### Local vs SLURM
 
@@ -231,9 +319,11 @@ O que o export (`scripts/export_results.sh`) copia:
 - `rdata/DEG.RData` e `deg/` (uma tabela por contraste), se a etapa de DEG rodou;
   `deg/DEG_DESLIGADA.txt` com o motivo, se ela foi pedida e desligada no parse
 
+- `ambiente.txt`, na raiz do `final_dir`: de onde vieram as ferramentas (ver "Imagem de execucao")
+
 e verifica por **conteudo** (nao existencia): nenhum arquivo de zero bytes, mesma contagem de
-`genes.results`/`SJ.out.tab` na origem e no destino, e `samtools quickcheck` em 5 BAMs
-sorteados (precisa de `samtools` no PATH, isto e, dentro do ambiente conda).
+`genes.results`/`SJ.out.tab` na origem e no destino, `ambiente.txt` terminando em `resultado=`,
+e `samtools quickcheck` em 5 BAMs sorteados (o export roda na imagem, que tem o `samtools`).
 
 | `output.keep_bams` | Exporta |
 |---|---|
@@ -296,6 +386,7 @@ do `interomics_snakemake` (`/home/ronald/Documentos/ronald/interomics_snakemake`
 ├── config.yaml
 ├── scripts/
 │   ├── build_reference.sh     # wrapper com flock
+│   ├── check_environment.sh   # prova de que as regras rodam na imagem (ambiente.txt)
 │   ├── export_results.sh      # work_dir -> final_dir, com verificacao
 │   └── cleanup_scratch.sh     # apaga o work_dir so apos conferir o export
 ├── profiles/local/            # execucao local (padrao)
@@ -310,6 +401,7 @@ do `interomics_snakemake` (`/home/ronald/Documentos/ronald/interomics_snakemake`
 
 ## Etapas
 
+0. **check_environment** - confere que as regras rodam na imagem e grava `ambiente.txt`
 1. **trim_reads** - fastp remove adaptadores e bases de baixa qualidade
 2. **map_reads** - STAR alinha ao genoma e ao transcriptoma, com read group, MAPQ unico 60
 3. **fix_read_group** - garante `@RG` completo no BAM coordenado (hardlink se ja valido)
