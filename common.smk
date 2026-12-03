@@ -210,6 +210,81 @@ RSEM_STRANDEDNESS = _RSEM_STRAND[STRANDEDNESS]
 
 
 #------------------------------------------------------------------------------
+# Imagem de execucao (container_image). Chamado SO pelo Snakefile da analise:
+# o reference.smk tambem inclui este arquivo e roda fora do portal, sem imagem.
+#
+# POR QUE ISTO EXISTE. Ate a v2.2.2 nenhuma regra rodava na imagem. O portal
+# lancava com `--sdm apptainer --container-image <sif>`, mas no Snakemake 9.27.1
+# `--container-image` e opcao de EXECUCAO REMOTA (a imagem onde o proprio
+# Snakemake roda, para Kubernetes e afins: cli.py, grupo "REMOTE EXECUTION").
+# O conteiner de uma REGRA so vem da diretiva `container:`/`containerized:`
+# (workflow.py, ~linha 2083); sem ela, `--sdm apptainer` nao faz nada e a
+# regra roda no PATH do host. Medido na corrida b1b6ddc9 (02/12/2026): o STAR
+# do Log.out era /mnt/shared/conda/envs/biohub_rnaseq/bin/STAR-avx2, e o DEG
+# parou com "apeglm nao esta no ambiente" -- o pacote esta na imagem, nao no
+# conda do host.
+#
+# O caminho vai SEM aspas para a linha do apptainer (deployment/singularity.py
+# monta o comando com str.format), por isso a gramatica estreita: absoluto,
+# segmentos que nao comecam com ponto (sem `.`/`..`), so [A-Za-z0-9._+-], .sif.
+#------------------------------------------------------------------------------
+_RE_IMAGEM = re.compile(
+    r"^/(?:[A-Za-z0-9_][A-Za-z0-9._+-]*/)*[A-Za-z0-9_][A-Za-z0-9._+-]*\.sif\Z"
+)
+
+
+def _bool_estrito(nome, v):
+    """Booleano do config sem a armadilha de bool("false") == True."""
+    if isinstance(v, bool):
+        return v
+    t = str(v).strip().lower()
+    if t in ("true", "1", "yes", "sim"):
+        return True
+    if t in ("false", "0", "no", "nao"):
+        return False
+    raise WorkflowError(f"{nome} = {v!r} invalido: use true ou false.")
+
+
+def resolver_imagem(cfg):
+    """Caminho da imagem validado, ou None no modo de desenvolvimento.
+
+    Sem `container_image` o parse para, salvo com `executar_sem_imagem: true`,
+    que so existe para rodar fora do portal (ver README). As duas juntas sao
+    recusadas: nao ha como saber qual das duas a pessoa quis, e o modo sem
+    imagem nunca pode vencer em silencio uma imagem que o portal mandou.
+    """
+    img = cfg.get("container_image")
+    sem = _bool_estrito("executar_sem_imagem", cfg.get("executar_sem_imagem", False))
+
+    if img is None or img == "":
+        if sem:
+            return None
+        raise WorkflowError(
+            "container_image ausente. Este workflow roda as regras dentro de uma imagem\n"
+            "apptainer (.sif) e se recusa a rodar sem ela, para nao usar em silencio as\n"
+            "ferramentas que estiverem no PATH do host.\n"
+            "  portal: a chave e escrita pelo portal no config.yaml da corrida; se faltou,\n"
+            "          o problema e do lancamento, nao do workflow.\n"
+            "  fora do portal: --sdm apptainer --config container_image=/caminho/imagem.sif\n"
+            "          ou, so em desenvolvimento, --config executar_sem_imagem=true para usar\n"
+            "          o ambiente conda ativo (ver README, secao 'Imagem de execucao')."
+        )
+    if sem:
+        raise WorkflowError(
+            "container_image e executar_sem_imagem=true ao mesmo tempo: use so uma das duas."
+        )
+    if not isinstance(img, str) or not _RE_IMAGEM.match(img):
+        raise WorkflowError(
+            f"container_image = {img!r} invalido: precisa ser caminho absoluto terminado\n"
+            "em .sif, so com letras, numeros, ponto, hifen, mais, sublinhado e barra,\n"
+            "sem espaco e sem segmento comecando por ponto."
+        )
+    if not os.path.isfile(img) or not os.access(img, os.R_OK):
+        raise WorkflowError(f"container_image = {img!r}: arquivo inexistente ou ilegivel.")
+    return img
+
+
+#------------------------------------------------------------------------------
 # Desenho experimental da DEG, decidido no PARSE.
 #
 # Tudo o que da para saber pela tabela e decidido aqui, antes de qualquer

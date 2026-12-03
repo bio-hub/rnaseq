@@ -18,6 +18,16 @@ min_version("9.0")
 configfile: "config.yaml"
 include: "common.smk"
 
+# Toda regra deste arquivo roda DENTRO da imagem (precisa de --sdm apptainer).
+# `--container-image` na linha de comando NAO faz isso -- ver resolver_imagem
+# em common.smk. As regras chamam scripts por {workflow.basedir}; dentro da
+# imagem esse diretorio so existe se for montado (o portal monta
+# /mnt/shared/workflows somente-leitura). Os handlers onstart/onsuccess/onerror
+# sao Python do orquestrador e rodam FORA da imagem, no host.
+IMAGEM = resolver_imagem(config)
+if IMAGEM:
+    container: IMAGEM
+
 # A referencia e um insumo externo e somente-leitura. Falhar no parse, com
 # mensagem clara, e melhor do que comecar a rodar e quebrar na metade.
 # A sentinela carrega o sjdbOverhang, entao isso tambem detecta divergencia
@@ -70,11 +80,50 @@ rule all:
         f"{FINAL}/.export_done",
 
 
+# Prova, gravada pelo proprio workflow, de onde as ferramentas vieram.
+#
+# Roda antes de tudo (o trim_reads depende dela) e para a corrida em minutos se
+# a regra nao estiver na imagem, ou se faltar um pacote R que a DEG vai usar.
+# Ate a v2.2.2 a mesma falha so aparecia no DEG, horas depois do STAR e do RSEM.
+# Os pacotes vem de lista fechada, decidida aqui a partir do plano da DEG.
+AMBIENTE = f"{W['logs']}/ambiente.txt"
+_PACOTES_R = []
+if DEG["on"]:
+    _PACOTES_R = ["DESeq2", "dplyr", "readr", "tibble", "ReactomePA", "org.Hs.eg.db"]
+    # DEG["params"] e nao DEG_P: este ainda nao existe neste ponto do arquivo.
+    if DEG["params"]["shrink"] in ("apeglm", "ashr"):
+        _PACOTES_R.append(DEG["params"]["shrink"])
+
+
+rule check_environment:
+    output:
+        AMBIENTE,
+    log:
+        f"{W['logs']}/ambiente.log",
+    threads: 1
+    resources:
+        mem_mb = 4000,
+        runtime = 15,
+    params:
+        modo = "imagem" if IMAGEM else "sem_imagem",
+        imagem = IMAGEM or "-",
+        pacotes = ",".join(_PACOTES_R) or "-",
+    shell:
+        """
+        bash {workflow.basedir:q}/scripts/check_environment.sh \
+            {output:q} {params.modo:q} {params.imagem:q} {params.pacotes:q} > {log:q} 2>&1
+        """
+
+
 # Trim adapters and low-quality reads
 rule trim_reads:
     input:
         r1 = f"{SAMPLES_DIR}/{{sample}}_1.fastq.gz",
         r2 = f"{SAMPLES_DIR}/{{sample}}_2.fastq.gz",
+        # ancient(): a checagem precisa EXISTIR antes do trim, mas o mtime dela nao
+        # pode refazer o trim. Sem isto, retomar com --rerun-triggers mtime uma
+        # corrida que ainda nao tinha ambiente.txt refaria trim, STAR e RSEM.
+        ambiente = ancient(AMBIENTE),
     output:
         r1 = f"{W['clean']}/{{sample}}_clean_1.fastq.gz",
         r2 = f"{W['clean']}/{{sample}}_clean_2.fastq.gz",
@@ -372,6 +421,7 @@ rule run_deg_analysis:
 def _entregaveis(wildcards):
     """O que precisa existir no work_dir antes de exportar."""
     alvos = [
+        AMBIENTE,
         *expand(f"{W['counts']}/{{sample}}_ReadsPerGene.out.tab", sample=SAMPLES),
         *expand(f"{W['counts']}/{{sample}}.genes.results", sample=SAMPLES),
         f"{W['logs']}/multiqc_report.html",

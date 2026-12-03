@@ -75,6 +75,16 @@ copiar "$WORK/logs" "$FINAL/logs" "RSEM cnt"       "*.cnt"
 if [ -d "$WORK/logs/multiqc_report_data" ]; then
     cp -ru "$WORK/logs/multiqc_report_data" "$FINAL/logs/" && echo "  multiqc_data: ok"
 fi
+# ambiente.txt (scripts/check_environment.sh) vai para a RAIZ do final_dir: e a
+# prova de procedencia que o portal confere. Sem ele, ou sem `resultado=` na
+# ultima linha, o export falha -- uma corrida sem prova nao e entregue como pronta.
+if [ -f "$WORK/logs/ambiente.txt" ] \
+   && tail -n 1 "$WORK/logs/ambiente.txt" | grep -Eq '^resultado=(OK|SEM_IMAGEM)$'; then
+    cp "$WORK/logs/ambiente.txt" "$FINAL/ambiente.txt" && echo "  ambiente.txt: $(tail -n 1 "$FINAL/ambiente.txt")"
+else
+    echo "  FALHA: $WORK/logs/ambiente.txt ausente ou sem 'resultado=' na ultima linha"
+    falhou=1
+fi
 
 echo
 echo "[3/4] BAMs (keep_bams=$KEEP)"
